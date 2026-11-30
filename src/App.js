@@ -154,6 +154,21 @@ const posInvoiceOf = ({ invoiceNo, taxId, remark, channel }) => {
   if (channel === "partner") return { has: true, src: "合作通路" };
   return { has: false, src: "" };
 };
+/* 匯入時「交易有、明細沒有」的單分兩種講（2026-11-30 老闆匯 11 月看到「7 張不算毛利」來問）：
+   kept＝雲端先前已有完整商品明細——多半是預訂單跨月付款：交易明細照付款日抓得到、訂單明細照開單日抓不到；
+         合併時沿用舊明細（見 processPOSParsed「保留舊明細」那段），毛利照算、不用補匯。
+   missing＝雲端也沒有明細，才是真的「先以營收入帳、不算毛利、要補匯」。
+   skip＝只看到退貨列的舊單（refundOnlyIds），另有一句提示，這裡兩邊都不算 */
+const posSplitOrphans = (orphanIds, prevOrders, skip) => {
+  const kept = [];
+  const missing = [];
+  (orphanIds || []).forEach((oid) => {
+    const hasOld = ((prevOrders || {})[oid]?.items || []).length > 0;
+    if (hasOld && skip && skip.has(oid)) return;
+    (hasOld ? kept : missing).push(oid);
+  });
+  return { kept, missing };
+};
 
 /* 依 YYYY-MM 把訂單分組 */
 const groupOrdersByMonth = (orders) => {
@@ -7884,12 +7899,20 @@ function ProfitCenter() {
     }
     posStage.current = { trans: null, orders: null };
     const n = Object.keys(newOrders).length;
+    /* 雲端先前已有明細的不算「沒對到」：合併會沿用舊明細（posSplitOrphans 說明） */
+    const { kept: orphanKept, missing: orphanMissing } = posSplitOrphans(
+      orphanTrans,
+      posOrders,
+      refundOnlyIds
+    );
     let msg = `已匯入 ${n} 筆門市訂單`;
     if (Object.keys(autoR).length)
       msg += `，自動對應 ${Object.keys(autoR).length} 項成本`;
     if (unmatched.length) msg += `；${unmatched.length} 項無成本資料`;
-    if (orphanTrans.length)
-      msg += `；${orphanTrans.length} 張交易沒有對到商品明細（已先以營收入帳、不算毛利；訂單明細日期範圍往前多抓一個月再匯一次即可補齊）`;
+    if (orphanMissing.length)
+      msg += `；${orphanMissing.length} 張交易沒有對到商品明細（已先以營收入帳、不算毛利；訂單明細日期範圍往前多抓一個月再匯一次即可補齊）`;
+    if (orphanKept.length)
+      msg += `；${orphanKept.length} 張是先前匯過的預訂單、這次付款，沿用原本的商品明細（毛利照算、不用補匯）`;
     if (orphanBuilt.length)
       msg += `；${orphanBuilt.length} 張訂單有商品明細但對不到交易紀錄（多半尚未付款或交易明細範圍沒抓到）——未入帳，補匯較新的交易明細即可`;
     if (refundOnlyIds.size)
@@ -7916,7 +7939,7 @@ function ProfitCenter() {
     toast(msg, {
       type:
         unmatched.length ||
-        orphanTrans.length ||
+        orphanMissing.length ||
         orphanBuilt.length ||
         unknownPay.size ||
         refundNoTxAmt
@@ -7928,7 +7951,8 @@ function ProfitCenter() {
       console.warn("[POS] 無法自動對應成本的商品：", unmatched);
     if (orphanBuilt.length)
       console.warn("[POS] 有明細但無交易紀錄（未入帳）的訂單：", orphanBuilt);
-    if (orphanTrans.length) console.warn("[POS] join 不到的交易：", orphanTrans);
+    if (orphanMissing.length) console.warn("[POS] join 不到、雲端也沒有明細的交易：", orphanMissing);
+    if (orphanKept.length) console.info("[POS] join 不到、沿用雲端舊明細的交易：", orphanKept);
   };
 
   const processFile = (f) => {
