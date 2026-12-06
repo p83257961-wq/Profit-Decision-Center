@@ -219,12 +219,23 @@ const SL_SHIPPING_RATES = {
   "7-11": 65,
   全家: 65,
   宅配: 120,
-  順豐: 250,
-  SF: 250,
   /* 門市取貨／自取：零運費（要排在宅配之前無所謂，名稱不重疊） */
   實體商店: 0,
   自取: 0,
 };
+/* 順豐（官網三個選項：港澳／中國／新加坡）另算，不走上面的固定表（老闆 2026-12-06「改」）：
+   有收運費＝成本記客人付的運費（官網級距 12-06 已照順豐帳單調到大致打平）；
+   免運單＝記帳單實付平均（2024-10～2026-11 順豐月結帳單用託運單號逐張對回官網訂單：
+   港澳免運單平均 571、中國 703；新加坡沒有常態免運，用 800）。
+   取代 2026-09-23「海外免運單運費記 0」——那條只剩 EMS／FedEx 沿用（沒有帳單可對）。
+   比對照陣列順序，比不到目的地的順豐單用第一格並標 ⚠ */
+const SL_SF_FREE_COST = [
+  ["香港", 570],
+  ["澳門", 570],
+  ["中國", 700],
+  ["新加坡", 800],
+];
+const slSF = (dlv) => /順豐|SF-EXPRESS/i.test(String(dlv || ""));
 /* 國際單：運費收入已含在付款總金額，成本＝該筆運費收入（比對不分大小寫）。
    SHOPLINE 實際名稱：「國際快捷（Express Mail Service）」「FedEx 國際快遞（美國）」 */
 const SL_INTL_METHODS = [
@@ -252,8 +263,20 @@ const slShipRate = (dlv) => {
   return null;
 };
 /* 國外卡代理：國際單＋順豐（官網的順豐三個選項都寄海外：港澳／中國／新加坡） */
-const slOverseas = (dlv) =>
-  slIntl(dlv) || /順豐|SF-EXPRESS/i.test(String(dlv || ""));
+const slOverseas = (dlv) => slIntl(dlv) || slSF(dlv);
+/* 順豐運費成本：回傳 { cost, free, known }（不是順豐回 null） */
+const slSfCost = (dlv, shippingIncome) => {
+  if (!slSF(dlv)) return null;
+  const si = numOrZero(shippingIncome);
+  if (si > 0) return { cost: si, free: false, known: true };
+  const d = String(dlv || "");
+  const hit = SL_SF_FREE_COST.find(([k]) => d.includes(k));
+  return {
+    cost: (hit || SL_SF_FREE_COST[0])[1],
+    free: true,
+    known: !!hit,
+  };
+};
 /* 回傳 { rate, flat }；比不到回 null。沒給日期＝用最新一段 */
 const slPayRate = (pay, date, overseas) => {
   const p = String(pay || "");
@@ -5194,10 +5217,17 @@ const slOrderFin = (order, fp, costsMap) => {
   const pf = order.revenue * pr.rate + pr.flat;
   let sc2;
   let dlvKnown = true;
-  /* 海外免運單（運費收入 0）：運費成本照老闆 2026-09-23 裁示維持記 0，但回傳 intlFreeShip
-     讓明細與匯入標 ⚠（實際寄 FedEx／EMS／順豐有付運費，淨利會偏高） */
+  /* 順豐先算（見 SL_SF_FREE_COST）：付運費記客付、免運記帳單平均。
+     其餘海外免運單（EMS／FedEx，運費收入 0）：運費成本照老闆 2026-09-23 裁示維持記 0，
+     但回傳 intlFreeShip 讓明細與匯入標 ⚠（實際有付運費，淨利會偏高） */
   let intlFreeShip = false;
-  if (slIntl(order.deliveryMethod)) {
+  let sfFreeEst = false;
+  const sf = slSfCost(order.deliveryMethod, order.shippingIncome);
+  if (sf) {
+    sc2 = sf.cost;
+    sfFreeEst = sf.free;
+    dlvKnown = sf.known;
+  } else if (slIntl(order.deliveryMethod)) {
     sc2 = numOrZero(order.shippingIncome);
     if (!(sc2 > 0)) intlFreeShip = true;
   } else {
@@ -5220,7 +5250,7 @@ const slOrderFin = (order, fp, costsMap) => {
   const cm = order.revenue - oc - pf - sc2;
   const tax = order.isTaxExempt ? 0 : order.revenue * dtr;
   const opx = order.revenue * oer;
-  return { pf, sc2, oc, cm, tax, opx, net: cm - opx - tax, payKnown, dlvKnown, intlFreeShip };
+  return { pf, sc2, oc, cm, tax, opx, net: cm - opx - tax, payKnown, dlvKnown, intlFreeShip, sfFreeEst };
 };
 
 /* 蝦皮退款口徑（2026-09-23 盤查 F04）：以前「退貨/退款狀態」只要非空就整單剔除，
@@ -5719,6 +5749,10 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
             l: `物流成本（${order.deliveryMethod || "—"}${
               fin.intlFreeShip
                 ? " ⚠ 海外免運單，運費成本記 0（實際有付運費，淨利偏高）"
+                : fin.sfFreeEst
+                ? fin.dlvKnown
+                  ? "；順豐免運單，記帳單實付平均"
+                  : ` ⚠ 順豐免運單比不到目的地，套港澳平均 ${fin.sc2}`
                 : fin.dlvKnown
                 ? ""
                 : ` ⚠ 比不到運費表，套預設 ${SL_SHIP_FALLBACK}`
@@ -7315,7 +7349,11 @@ function ProfitCenter() {
     const unkDlv = new Set();
     const unkPay = new Set();
     Object.values(newOrders).forEach((o) => {
-      if (!slIntl(o.deliveryMethod) && slShipRate(o.deliveryMethod) === null)
+      if (
+        !slSF(o.deliveryMethod) &&
+        !slIntl(o.deliveryMethod) &&
+        slShipRate(o.deliveryMethod) === null
+      )
         unkDlv.add(o.deliveryMethod || "（空白）");
       if (slPayRate(o.paymentMethod) === null)
         unkPay.add(o.paymentMethod || "（空白）");
@@ -7325,6 +7363,7 @@ function ProfitCenter() {
     ).length;
     const intlFree = Object.values(newOrders).filter(
       (o) =>
+        !slSF(o.deliveryMethod) &&
         slIntl(o.deliveryMethod) &&
         !(numOrZero(o.shippingIncome) > 0) &&
         !String(o.status || "").includes("取消")
