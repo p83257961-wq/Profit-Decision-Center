@@ -754,24 +754,17 @@ const CSS = `
 @media(max-width:900.98px){.gm{grid-template-columns:1fr;}.side-sticky{position:static!important;}}
 @media(max-width:1100.98px){.g4{grid-template-columns:repeat(2,minmax(0,1fr));}.g3{grid-template-columns:repeat(2,minmax(0,1fr));}}
 /* 1024 左右的視窗：訂單表先收掉次要欄，淨利不用右滑才看得到 */
-@media(min-width:601px) and (max-width:1200.98px){
+@media(min-width:601px) and (max-width:1100.98px){
   .tb-ord-sl th:nth-child(3),.tb-ord-sl td:nth-child(3),.tb-ord-sl th:nth-child(4),.tb-ord-sl td:nth-child(4){display:none;}
   .tb-ord-sp th:nth-child(4),.tb-ord-sp td:nth-child(4),.tb-ord-sp th:nth-child(5),.tb-ord-sp td:nth-child(5){display:none;}
   .tb-ord-sl,.tb-ord-sp{min-width:0!important;}
   .tb-ord-sp td:nth-child(2)>div{max-width:140px!important;}
 }
-/* 門市表欄多（minWidth 900），1201–1279 也放不下，範圍拉到 1279（1280 起完整九欄剛好放得下，
-   備註欄有客人名字要留）；商品欄內層 div 也要壓，只壓 td 壓不住 nowrap 的內容寬（2026-11-04 複審） */
-@media(min-width:601px) and (max-width:1279.98px){
+/* 門市表欄多（minWidth 900）；1101 起九欄都留（2026-12-22 直立螢幕跟主螢幕同一套），這裡只管 1100 以下；商品欄內層 div 也要壓，只壓 td 壓不住 nowrap 的內容寬（2026-11-04 複審） */
+@media(min-width:601px) and (max-width:1100.98px){
   .tb-ord th:nth-child(4),.tb-ord td:nth-child(4),.tb-ord th:nth-child(6),.tb-ord td:nth-child(6){display:none;}
   .tb-ord{min-width:0!important;}
   .tb-ord td:nth-child(3)>div{max-width:130px!important;}
-}
-/* 1280–1359（電腦版最窄的那一段）：九欄在 1280「剛好放得下」是 2026-11-04 的資料。11-13 老闆把
-   六個通路都計入之後，企業採購、經銷的金額位數變多，表格最少要 936px、容器只有 913px，超出 23px
-   要橫滑。內距 14→10 省 72px，九欄都留著（備註欄有客人名字）；1360 起容器夠寬，維持原樣 */
-@media(min-width:1280px) and (max-width:1359.98px){
-  .tb-ord th,.tb-ord td{padding-left:10px!important;padding-right:10px!important;}
 }
 /* 1100 以下側欄還在、表格更窄：門市再收毛利欄（開單異常 ⚠ 改顯示在淨利欄，同手機） */
 @media(min-width:601px) and (max-width:1100.98px){
@@ -926,6 +919,9 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   /* 成本表右邊有空位，品名多露一點 */
   .tb-cost td:nth-child(1){max-width:min(560px,calc(100vw - 1120px))!important;}
   .tb-ord td:nth-child(3)>div{max-width:min(300px,calc(100vw - 1330px))!important;}
+}
+/* 1101 以上（主螢幕與直立螢幕）：圓環同一排、兩塊並排 */
+@media(min-width:1101px){
   /* 圓環留在右邊，左邊那幾行說明放不下就自己換行 */
   .hero-row{flex-wrap:nowrap!important;}
   .hero-row>:first-child{flex:0 1 auto;min-width:0;}
@@ -934,8 +930,8 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .ov-root>.ov-alert:has(+.ov-trend){grid-column:1;}
   .ov-root>.ov-alert+.ov-trend{grid-column:2;}
 }
-/* 1001–1499（老闆的直立螢幕約 1200 在這一段）：總覽主卡左邊放淨利與兩個比率、右邊放圓環，圓環不再掉到下一排空一大塊 */
-@media(min-width:1001px) and (max-width:1499.98px){
+/* 1001–1100：總覽主卡左邊放淨利與兩個比率、右邊放圓環，圓環不再掉到下一排空一大塊 */
+@media(min-width:1001px) and (max-width:1100.98px){
   .hero-row{display:grid!important;grid-template-columns:minmax(0,auto) minmax(0,auto) 420px;justify-content:space-between;gap:22px 36px!important;}
   .hero-row>:first-child{grid-column:1/3;}
   .hero-row>.ov-k1{grid-column:1;}
@@ -943,22 +939,13 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .hero-row>.pie-box{grid-column:3;grid-row:1/3;}
 }
 /* 字放大後表格要更寬才放得下，收欄的寬度跟著往上移（收的欄位和順序照原本：次要欄先收，點那一列都看得到） */
-@media(min-width:1280px) and (max-width:1499.98px){
-  .tb-ord th,.tb-ord td{padding-left:7px!important;padding-right:7px!important;}
-}
-@media(min-width:1280px) and (max-width:1499.98px){
-  .tb-cost th,.tb-cost td{padding-left:9px!important;padding-right:9px!important;}
-}
-@media(min-width:1280px) and (max-width:1359.98px){
-  .tb-ord th:nth-child(6),.tb-ord td:nth-child(6){display:none;}
-}
-@media(min-width:601px) and (max-width:1279.98px){
+@media(min-width:601px) and (max-width:1100.98px){
   .tb-cost th,.tb-cost td{padding-left:6px!important;padding-right:6px!important;}
   .tb-cost td:nth-child(1){max-width:225px!important;}
   .tb-ch{min-width:0!important;}
   .tb-ch th,.tb-ch td{padding-left:5px!important;padding-right:5px!important;}
 }
-@media(min-width:601px) and (max-width:1150.98px){
+@media(min-width:601px) and (max-width:1100.98px){
   .tb-ch th:nth-child(6),.tb-ch td:nth-child(6),.tb-ch th:nth-child(9),.tb-ch td:nth-child(9){display:none;}
   .tb-ch td:nth-child(2){white-space:normal!important;}
 }
@@ -987,20 +974,13 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 @media(min-width:601px){
   .tb-ch input[type=checkbox]{display:block;}
 }
-@media(min-width:1101px) and (max-width:1199.98px){
-  .hx-main .hero-num{font-size:60px!important;}
-}
 /* 1101–1499：品名改成最多兩行（只露一行時，蝦皮的品名會只剩店名，看不出是哪一款） */
 @media(min-width:1101px) and (max-width:1499.98px){
   .tb-cost td:nth-child(1)>div:first-child,.tb-ord-sp td:nth-child(2)>div{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.4;}
   .tb-ord-sp td:nth-child(2)>div{max-width:320px!important;}
   .tb-ord th,.tb-ord td:nth-child(9){white-space:nowrap;}
 }
-@media(min-width:1101px) and (max-width:1279.98px){
-  .tb-ord th,.tb-ord td{padding-left:6px!important;padding-right:6px!important;}
-  .tb-ord td:nth-child(3)>div{max-width:130px!important;}
-}
-@media(min-width:1001px) and (max-width:1199.98px){
+@media(min-width:1001px) and (max-width:1100.98px){
   [data-theme] .kpi-num{font-size:2.1vw!important;letter-spacing:-0.06em!important;}
   [data-theme] .wf-num{font-size:clamp(16px,1.55vw,20px)!important;}
 }
@@ -1008,11 +988,8 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 @media(min-width:601px) and (max-width:1499.98px){
   .hd-r:has(.hd-range) .sync-dot .m-hide{display:none;}
 }
-@media(min-width:1200px) and (max-width:1499.98px){
-  .tb-cost td:nth-child(1){min-width:210px;}
-}
 /* 上面收掉的通路表欄位：點那一列往下展開就看得到（跟手機同一套，斷點要跟 JSX 的 tapCh 一致） */
-@media(min-width:601px) and (max-width:1150.98px){
+@media(min-width:601px) and (max-width:1100.98px){
   .tb-ch .m-chev{display:inline-block;vertical-align:-3px;margin-left:4px;color:var(--t3);}
   .tb-ch tr[tabindex]{cursor:pointer;}
 }
@@ -1020,7 +997,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .tb-ov .m-chev{display:inline-block;color:var(--t3);}
   .tb-ov tr[tabindex]{cursor:pointer;}
 }
-@media(min-width:601px) and (max-width:1150.98px){
+@media(min-width:601px) and (max-width:1100.98px){
   .m-chev.on{transform:rotate(180deg);}
   .page-wrap .row-more>td:first-child{padding:8px 14px!important;background:var(--s2)!important;border-bottom:1px solid var(--s3);}
   .rm-grid{font-size:16px;text-align:left;display:grid;grid-template-columns:1fr 1fr;gap:0 40px;}
@@ -1030,6 +1007,85 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 }
 @media(min-width:601px) and (max-width:760.98px){
   .tb-ov td:first-child>div:first-child{flex-wrap:wrap;gap:2px 6px!important;}
+}
+/* ─── 直立螢幕（1101–1499）：排法跟主螢幕同一套，尺寸收小（老闆 2026-12-22「其他系統也照這樣排版」）──
+   他的直立螢幕約 1198 寬，100% 縮放就要看到跟主螢幕一樣的左右並排、一樣的欄數。
+   --d 是「離主螢幕多近」：1198 寬＝0px、1500 寬＝1px，中間連續變化；尺寸寫成 小的 + 差多少*var(--d)。
+   主螢幕（1500 以上）、1100 以下與手機都不吃這一段。 */
+@media(min-width:1101px) and (max-width:1499.98px){
+  [data-theme]{--d:calc((100vw - 1198px) / 302);}
+  /* 字 */
+  [data-theme] [style*="font-size: 10px"]{font-size:calc(13px + 1*var(--d))!important;}
+  [data-theme] [style*="font-size: 11px"],[data-theme] [style*="font-size: 12px"]{font-size:calc(14px + 1*var(--d))!important;}
+  [data-theme] [style*="font-size: 13px"],[data-theme] [style*="font-size: 14px"]{font-size:calc(15px + 1*var(--d))!important;}
+  [data-theme] [style*="font-size: 15px"],[data-theme] [style*="font-size: 16px"]{font-size:calc(16px + 2*var(--d))!important;}
+  [data-theme] input[style],[data-theme] select[style]{font-size:calc(15px + 1*var(--d))!important;}
+  [data-theme] .hx-k{font-size:calc(15px + 1*var(--d))!important;}
+  [data-theme] .wf-cell>div:first-child,[data-theme] .go-btn{font-size:calc(14px + 1*var(--d))!important;}
+  [data-theme] .hero-num{font-size:calc(54px + 18*var(--d))!important;}
+  [data-theme] .hero-num-md{font-size:calc(50px + 14*var(--d))!important;}
+  [data-theme] .hero-pct{font-size:calc(38px + 10*var(--d))!important;}
+  [data-theme] .hero-pct-md{font-size:calc(35px + 9*var(--d))!important;}
+  [data-theme] .kpi-num{font-size:calc(25px + 6.5*var(--d))!important;letter-spacing:-0.03em!important;}
+  [data-theme] .kpi-num-md{font-size:calc(23px + 4.75*var(--d))!important;}
+  [data-theme] .wf-num{font-size:calc(19px + 3.5*var(--d))!important;}
+  [data-theme] .gk>div>div:nth-child(2){font-size:calc(17px + 3*var(--d))!important;}
+  /* 按鈕、輸入框：矮一點，還是好點 */
+  [data-theme] button,[data-theme] select,[data-theme] input:not([type=checkbox]),[data-theme] [role=button]{min-height:max(36px,calc(36px + 4*var(--d)))!important;}
+  [data-theme] button[style*="width: 24px"]{min-width:max(32px,calc(32px + 4*var(--d)))!important;min-height:max(32px,calc(32px + 8*var(--d)))!important;}
+  [data-theme] button[aria-label$="一頁"]{min-width:36px!important;}
+  .page-wrap label{min-height:max(36px,calc(36px + 4*var(--d)));}
+  .hd-theme{width:36px!important;height:36px!important;}
+  /* 頁首、側欄、卡片的留白 */
+  [data-theme] .hd-wrap{padding:calc(8px + 2*var(--d)) calc(16px + 8*var(--d))!important;}
+  [data-theme] .hd-tabs>button{padding:0 calc(17px + 3*var(--d))!important;}
+  [data-theme] .page-wrap{padding:calc(14px + 6*var(--d)) calc(16px + 8*var(--d)) 60px!important;}
+  .gm{grid-template-columns:calc(214px + 90*var(--d)) minmax(0,1fr);gap:calc(14px + 6*var(--d));}
+  .side-sticky{top:calc(64px + 12*var(--d))!important;padding:calc(12px + 4*var(--d))!important;}
+  .g4,.g3{gap:calc(10px + 2*var(--d));}
+  .ov-root{grid-template-columns:minmax(0,5fr) minmax(0,7fr)!important;} /* 趨勢圖給寬一點：12 個月的月份才不會擠在一起 */
+  .ov-root{gap:calc(12px + 4*var(--d))!important;}
+  .page-wrap [style*="padding: 24px"]{padding:calc(16px + 8*var(--d))!important;}
+  .page-wrap [style*="padding: 22px 24px"]{padding:calc(13px + 9*var(--d)) calc(16px + 8*var(--d))!important;}
+  .page-wrap [style*="padding: 32px 36px"]{padding:calc(16px + 16*var(--d)) calc(20px + 16*var(--d))!important;}
+  .page-wrap [style*="padding: 28px 36px"]{padding:calc(16px + 12*var(--d)) calc(20px + 16*var(--d))!important;}
+  .page-wrap [style*="padding: 20px 22px"]{padding:calc(12px + 8*var(--d)) calc(16px + 6*var(--d))!important;}
+  .page-wrap [style*="margin-top: 28px"]{margin-top:calc(16px + 12*var(--d))!important;}
+  .page-wrap [style*="padding-top: 20px"],.gcmp{padding-top:calc(13px + 7*var(--d))!important;}
+  .page-wrap [style*="margin-bottom: 28px"]{margin-bottom:calc(16px + 12*var(--d))!important;}
+  .page-wrap [style*="margin-bottom: 20px"],.page-wrap [style*="margin-bottom: 24px"]{margin-bottom:calc(14px + 7*var(--d))!important;}
+  .page-wrap [style*="margin-top: 20px"]{margin-top:calc(13px + 7*var(--d))!important;}
+  .gcmp-c{padding:0 calc(11px + 5*var(--d));}
+  .gcmp-c:first-child{padding-left:0;}
+  .gcmp-c:last-child{padding-right:0;}
+  .hero-row{gap:calc(22px + 18*var(--d))!important;}
+  .ov-inv span{display:inline-block;margin-left:0!important;}
+  .pie-box svg{overflow:visible;} /* 圓環縮小後，兩位數佔比的標籤會比圖寬一點，不要裁掉 */
+  .hero-row>.ov-k,.hero-row>.pie-box{flex:0 0 auto;white-space:nowrap;}
+  .page-wrap [style*="padding: 18px 24px"]{padding:calc(14px + 4*var(--d)) calc(16px + 8*var(--d))!important;}
+  /* 說明小字要換行時，換在標點或空格，不把「單月」「檢視」拆成兩行 */
+  .g4 div,.g3 div,.hx-l div{word-break:keep-all;overflow-wrap:break-word;}
+  [data-theme] .side-sticky input[type=number][style*="width: 7"],[data-theme] .side-sticky input[type=number][style*="width: 6"]{width:calc(82px + 14*var(--d))!important;}
+  /* 原料庫的組件：主螢幕一排三個，這裡放兩個（三個會把名稱切掉） */
+  .page-wrap div:has(>.cp-item){display:grid!important;grid-template-columns:repeat(auto-fill,minmax(396px,1fr));}
+  .page-wrap .cp-item{display:flex!important;min-width:0;}
+  [data-theme] .cp-item>input:nth-child(1){flex:1 1 0;width:0!important;min-width:0;}
+  [data-theme] .cp-item>input:nth-child(2){flex:0 0 auto;width:max(86px,calc(86px + 16*var(--d)))!important;}
+  [data-theme] .cp-item>input:nth-child(3){flex:0 0 78px;width:78px!important;}
+  /* 表格：欄數跟主螢幕一樣，靠字級、內距、品名兩行放下 */
+  [data-theme] table th{font-size:calc(14px + 1*var(--d))!important;white-space:nowrap;}
+  [data-theme] table td[style*="font-size: 12px"],[data-theme] table td[style*="font-size: 13px"]{font-size:calc(15px + 1*var(--d))!important;}
+  .tb-ord,.tb-ord-sl,.tb-ord-sp,.tb-cost,.tb-ch{min-width:0!important;}
+  .tb-ord-sl th,.tb-ord-sl td,.tb-ord-sp th,.tb-ord-sp td{padding:calc(7px + 3*var(--d)) calc(8px + 6*var(--d))!important;}
+  .tb-ord th,.tb-ord td{padding:calc(7px + 3*var(--d)) calc(5px + 3*var(--d))!important;}
+  .tb-ord td[colspan],.tb-ord-sl td[colspan],.tb-ord-sp td[colspan],.tb-cost td[colspan]{padding:12px 16px!important;}
+  [data-theme] table.tb-ord td[style*="font-size: 13px"]{font-size:calc(14px + 2*var(--d))!important;}
+  .tb-ord td:nth-child(3)>div,.tb-ord-sp td:nth-child(2)>div{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.35;}
+  .tb-ord td:nth-child(3)>div{max-width:calc(120px + 60*var(--d))!important;}
+  .tb-cost th,.tb-cost td{padding:4px calc(7px + 3*var(--d))!important;}
+  .tb-cost td:nth-child(1){max-width:calc(320px + 60*var(--d))!important;}
+  .tb-cost th{padding-top:8px!important;padding-bottom:8px!important;}
+  .tb-ch th,.tb-ch td{padding:calc(6px + 3*var(--d)) calc(6px + 4*var(--d))!important;}
 }
 /* ─── 行動版版面（≤600px）─────────────────────────────────────────
    老闆 2026-09-06：「手機不需要的可以省略，電腦版不動」。
@@ -2066,7 +2122,7 @@ function POSDashboard({
   const chTotal = sumPosChannels(data.channels.filter((c) => !c.excluded));
   /* 手機：通路拆解只留營收與淨利率，點那一列看其餘欄位 */
   /* 通路拆解表：這個寬度以下會收欄，點列才有得看（斷點跟 CSS 的 .tb-ch 收欄一致） */
-  const tapCh = useIsNarrow("(max-width:1150.98px)");
+  const tapCh = useIsNarrow("(max-width:1100.98px)");
   const [openCh, setOpenCh] = useState(null);
   /* 經銷·老客價底下拆兩行看來源（老闆 2026-10-26 零售付款的公版單改歸這裡）：只看不勾選、不進合計。
      本期有搬過來的公版單才拆（全是搬過來的時另一行 0 筆）；沒有就不多兩行 */
@@ -3357,6 +3413,8 @@ function OverviewDashboard({
   const slD = slData?.summary;
   const spS = spData?.s;
   const isDark = theme === "dark";
+  /* 直立螢幕：排法同主螢幕、尺寸收小。要放在「沒資料就先返回」之前 */
+  const mid = useIsNarrow("(min-width:1101px) and (max-width:1499.98px)");
   const narrow = useIsNarrow();
   /* 手機：六通路表只留營收與淨利率，點那一列看其餘欄位 */
   /* 總覽六通路表：這個寬度以下會收欄，點列才有得看（斷點跟 CSS 的 .tb-ov 收欄一致） */
@@ -3873,11 +3931,11 @@ function OverviewDashboard({
   ].filter((d) => d.v > 0);
   /* 手機不畫外圈標籤（字放大後左右會被切掉，下面的圖例本來就有每一項的佔比），環放大、
      中間的合計用 16px */
-  const pieW = narrow ? 220 : 420;
-  const pieH = narrow ? 196 : 230;
-  const pieIR = narrow ? 66 : 68;
-  const pieOR = narrow ? 94 : 98;
-  const pieCW = narrow ? 124 : 126;
+  const pieW = narrow ? 220 : mid ? 320 : 420;
+  const pieH = narrow ? 196 : mid ? 178 : 230;
+  const pieIR = narrow ? 66 : mid ? 52 : 68;
+  const pieOR = narrow ? 94 : mid ? 75 : 98;
+  const pieCW = narrow ? 124 : mid ? 100 : 126;
   const RAD = Math.PI / 180;
   const renderPieLabel = ({ cx, cy, midAngle, outerRadius, percent, name }) => {
     if (narrow || !(percent >= 0.04)) return null;
@@ -4248,7 +4306,7 @@ function OverviewDashboard({
                   style={{
                     position: "absolute",
                     left: pieW / 2 - pieCW / 2,
-                    top: pieH / 2 - 23,
+                    top: pieH / 2 - (mid ? 20 : 23),
                     width: pieCW,
                     textAlign: "center",
                     pointerEvents: "none",
@@ -5125,7 +5183,7 @@ function OverviewDashboard({
               </span>
             )}
           </div>
-          <ResponsiveContainer width="100%" height={narrow ? 230 : 300}>
+          <ResponsiveContainer width="100%" height={narrow ? 230 : mid ? 236 : 300}>
             <ComposedChart
               data={trendData}
               margin={{ top: 4, right: 16, left: -8, bottom: 4 }}
@@ -5137,8 +5195,10 @@ function OverviewDashboard({
               />
               <XAxis
                 dataKey="label"
+                /* 直立螢幕 12 個月以內逐月都印；不寫的話，視窗從主螢幕拖到直立螢幕會漏印幾個月 */
+                interval={mid && trendData.length <= 12 ? 0 : "preserveEnd"}
                 tick={{
-                  fontSize: 14,
+                  fontSize: mid ? 13 : 14,
                   fill: "var(--t3)",
                   fontFamily: mono,
                   fontWeight: 600,
@@ -5148,7 +5208,7 @@ function OverviewDashboard({
                 dy={4}
               />
               <YAxis
-                tick={{ fontSize: 14, fill: "var(--t3)", fontFamily: mono }}
+                tick={{ fontSize: mid ? 13 : 14, fill: "var(--t3)", fontFamily: mono }}
                 axisLine={false}
                 tickLine={false}
                 /* 單位用「萬」：以前是 3200k，要自己換算才知道是 320 萬（2026-11-12 掃描） */
