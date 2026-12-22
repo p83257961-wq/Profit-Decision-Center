@@ -868,6 +868,169 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 /* 手機版專用的東西：電腦與平板一律看不到、也不佔位置（Fold 的外層用 display:contents＝等於沒有這一層） */
 .mf,.mf-body{display:contents;}
 .mf-btn,.m-only,.m-inl,.m-rev,.m-chev{display:none;}
+/* ─── 電腦版字放大（2026-12-22，照同天老闆核准的營收戰情室電腦版：最小字 14、能按的至少 40px 高、內容寬到 1880）──
+   只關在 601px 以上，手機（≤600）走下面那一段，兩邊互不影響。顏色、數字算法、欄位都不變。
+   字級一樣是比對 inline style 字串（React 會寫成「font-size: 11px」）；程式裡新加一級字，這裡和手機那段都要補。
+   有自己 class 的要在前面加 [data-theme]，不然會被這幾條蓋掉。 */
+@media(min-width:601px){
+  [data-theme] [style*="font-size: 10px"]{font-size:14px!important;}
+  [data-theme] [style*="font-size: 11px"],[data-theme] [style*="font-size: 12px"]{font-size:15px!important;}
+  [data-theme] [style*="font-size: 13px"],[data-theme] [style*="font-size: 14px"]{font-size:16px!important;}
+  [data-theme] [style*="font-size: 15px"],[data-theme] [style*="font-size: 16px"]{font-size:18px!important;}
+  [data-theme] input[style],[data-theme] select[style]{font-size:16px!important;}
+  [data-theme] svg[width="10"],[data-theme] svg[width="11"],[data-theme] svg[width="12"],[data-theme] svg[width="13"]{width:16px;height:16px;flex:0 0 auto;}
+  /* ── 能按的東西 ── */
+  [data-theme] button,[data-theme] select,[data-theme] input:not([type=checkbox]),[data-theme] [role=button]{min-height:40px!important;}
+  [data-theme] button[style*="width: 24px"]{min-width:36px!important;}
+  [data-theme] button[style*="width: 24px"] svg{width:18px;height:18px;}
+  [data-theme] button[aria-label$="一頁"]{min-width:40px!important;font-size:18px!important;}
+  [data-theme] span[role=button]{align-items:center;}
+  input[type=checkbox]{width:20px;height:20px;}
+  .page-wrap label{min-height:40px;}
+  /* ── 頁首 ── */
+  .hd-wrap,.page-wrap{max-width:1928px!important;}
+  [data-theme] .hd-l h1{font-size:20px!important;}
+  [data-theme] .hd-tabs>button{font-size:16px!important;padding:0 20px!important;}
+  .hd-theme{width:40px!important;height:40px!important;}
+  .hd-sel{field-sizing:content;min-width:104px;max-width:300px;}
+  .tt-pct{width:64px!important;flex-shrink:0;}
+  .side-sticky{top:76px!important;}
+  /* ── 主卡 ── */
+  [data-theme] .hx-k{font-size:16px!important;}
+  [data-theme] .wf-cell>div:first-child{font-size:15px!important;}
+  [data-theme] .wf-num{font-size:clamp(20px,1.5vw,26px)!important;}
+  [data-theme] .kpi-num{font-size:clamp(24px,2.1vw,36px)!important;}
+  [data-theme] .kpi-num-md{font-size:clamp(22px,1.85vw,32px)!important;}
+  [data-theme] .go-btn{font-size:15px!important;}
+  [data-theme] .gk>div>div:nth-child(2){font-size:20px!important;}
+  /* ── 表格：字 15、數字不折行；內層捲動區跟著拉高，一次看到的列數不變少 ── */
+  .page-wrap [style*="max-height: 500px"],.page-wrap [style*="max-height: 480px"]{max-height:min(74vh,820px)!important;}
+  [data-theme] table th{font-size:15px!important;}
+  [data-theme] table td[style*="font-size: 12px"],[data-theme] table td[style*="font-size: 13px"]{font-size:16px!important;}
+  .tb-cost td{padding-top:6px!important;padding-bottom:6px!important;}
+  /* 品名下面那行「久未售出・最後 2026-02-10（N 天前）」放不下就換行，不要切掉 */
+  .tb-cost td:nth-child(1)>div+div{white-space:normal!important;}
+  .fp-h{flex-wrap:wrap;row-gap:0!important;}
+  .snap-nb{display:inline-block;}
+  /* ── 寫死寬度的輸入框（字放大後數字會被切）── */
+  [data-theme] input[style*="width: 60px"],[data-theme] input[style*="width: 72px"],[data-theme] input[style*="width: 76px"],[data-theme] input[style*="width: 80px"]{width:96px!important;}
+  [data-theme] input[style*="width: 110px"]{width:190px!important;}
+  [data-theme] input[style*="width: 170px"],[data-theme] input[style*="width: 180px"],[data-theme] input[style*="width: 200px"]{width:250px!important;}
+  [data-theme] input[style*="max-width: 300px"],[data-theme] [style*="max-width: 360px"]{max-width:460px!important;}
+  .dlg{max-width:520px!important;}
+}
+/* 主螢幕（1500 以上）：側欄加寬；總覽的「需要注意」和「月度趨勢」並排，少捲一段 */
+@media(min-width:1500px){
+  .gm{grid-template-columns:304px minmax(0,1fr);}
+  .snap-li{font-family:inherit!important;white-space:nowrap;}
+  /* 成本表右邊有空位，品名多露一點 */
+  .tb-cost td:nth-child(1){max-width:min(560px,calc(100vw - 1120px))!important;}
+  .tb-ord td:nth-child(3)>div{max-width:min(300px,calc(100vw - 1330px))!important;}
+  /* 圓環留在右邊，左邊那幾行說明放不下就自己換行 */
+  .hero-row{flex-wrap:nowrap!important;}
+  .hero-row>:first-child{flex:0 1 auto;min-width:0;}
+  .ov-root{display:grid!important;grid-template-columns:minmax(0,1fr) minmax(0,1fr);}
+  .ov-root>*{grid-column:1/-1;min-width:0;}
+  .ov-root>.ov-alert:has(+.ov-trend){grid-column:1;}
+  .ov-root>.ov-alert+.ov-trend{grid-column:2;}
+}
+/* 1001–1499（老闆的直立螢幕約 1200 在這一段）：總覽主卡左邊放淨利與兩個比率、右邊放圓環，圓環不再掉到下一排空一大塊 */
+@media(min-width:1001px) and (max-width:1499.98px){
+  .hero-row{display:grid!important;grid-template-columns:minmax(0,auto) minmax(0,auto) 420px;justify-content:space-between;gap:22px 36px!important;}
+  .hero-row>:first-child{grid-column:1/3;}
+  .hero-row>.ov-k1{grid-column:1;}
+  .hero-row>.ov-k2{grid-column:2;}
+  .hero-row>.pie-box{grid-column:3;grid-row:1/3;}
+}
+/* 字放大後表格要更寬才放得下，收欄的寬度跟著往上移（收的欄位和順序照原本：次要欄先收，點那一列都看得到） */
+@media(min-width:1280px) and (max-width:1499.98px){
+  .tb-ord th,.tb-ord td{padding-left:7px!important;padding-right:7px!important;}
+}
+@media(min-width:1280px) and (max-width:1499.98px){
+  .tb-cost th,.tb-cost td{padding-left:9px!important;padding-right:9px!important;}
+}
+@media(min-width:1280px) and (max-width:1359.98px){
+  .tb-ord th:nth-child(6),.tb-ord td:nth-child(6){display:none;}
+}
+@media(min-width:601px) and (max-width:1279.98px){
+  .tb-cost th,.tb-cost td{padding-left:6px!important;padding-right:6px!important;}
+  .tb-cost td:nth-child(1){max-width:225px!important;}
+  .tb-ch{min-width:0!important;}
+  .tb-ch th,.tb-ch td{padding-left:5px!important;padding-right:5px!important;}
+}
+@media(min-width:601px) and (max-width:1150.98px){
+  .tb-ch th:nth-child(6),.tb-ch td:nth-child(6),.tb-ch th:nth-child(9),.tb-ch td:nth-child(9){display:none;}
+  .tb-ch td:nth-child(2){white-space:normal!important;}
+}
+@media(min-width:601px) and (max-width:960.98px){
+  .sync-dot .m-hide{display:none;}
+  .tb-ov{min-width:0!important;}
+  .tb-ov th,.tb-ov td{padding-left:6px!important;padding-right:6px!important;}
+  .tb-ov th:nth-child(4),.tb-ov td:nth-child(4),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(8),.tb-ov td:nth-child(8){display:none;}
+  .tb-ch th:nth-child(4),.tb-ch td:nth-child(4),.tb-ch th:nth-child(5),.tb-ch td:nth-child(5){display:none;}
+  .tb-cost th,.tb-cost td{padding-left:4px!important;padding-right:4px!important;}
+  .tb-cost td:nth-child(1)>div{white-space:normal!important;}
+  .tb-ord th,.tb-ord td,.tb-ord-sp th,.tb-ord-sp td{padding-left:5px!important;padding-right:5px!important;}
+  .tb-ord td:nth-child(3)>div,.tb-ord-sp td:nth-child(2)>div{max-width:90px!important;}
+}
+/* 通路名稱與「老闆關係單」放不下時標籤換到下一行，讓位給金額 */
+@media(min-width:601px) and (max-width:1439.98px){
+  .tb-ch td:nth-child(2){white-space:normal!important;}
+  .tb-ch td:nth-child(2)>span{display:inline-block;}
+}
+@media(min-width:1101px){
+  /* 淨利率固定在主卡右邊，左邊說明太長就自己換行 */
+  .hx-main{flex-wrap:nowrap!important;}
+  .hx-main>.hx-l{min-width:0;flex:1 1 auto;}
+  .hx-main>.hero-side{flex:0 0 auto;}
+}
+@media(min-width:601px){
+  .tb-ch input[type=checkbox]{display:block;}
+}
+@media(min-width:1101px) and (max-width:1199.98px){
+  .hx-main .hero-num{font-size:60px!important;}
+}
+/* 1101–1499：品名改成最多兩行（只露一行時，蝦皮的品名會只剩店名，看不出是哪一款） */
+@media(min-width:1101px) and (max-width:1499.98px){
+  .tb-cost td:nth-child(1)>div:first-child,.tb-ord-sp td:nth-child(2)>div{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.4;}
+  .tb-ord-sp td:nth-child(2)>div{max-width:320px!important;}
+  .tb-ord th,.tb-ord td:nth-child(9){white-space:nowrap;}
+}
+@media(min-width:1101px) and (max-width:1279.98px){
+  .tb-ord th,.tb-ord td{padding-left:6px!important;padding-right:6px!important;}
+  .tb-ord td:nth-child(3)>div{max-width:130px!important;}
+}
+@media(min-width:1001px) and (max-width:1199.98px){
+  [data-theme] .kpi-num{font-size:2.1vw!important;letter-spacing:-0.06em!important;}
+  [data-theme] .wf-num{font-size:clamp(16px,1.55vw,20px)!important;}
+}
+/* 自訂區間多兩個日期格：同步時間先收，頁首少疊一排 */
+@media(min-width:601px) and (max-width:1499.98px){
+  .hd-r:has(.hd-range) .sync-dot .m-hide{display:none;}
+}
+@media(min-width:1200px) and (max-width:1499.98px){
+  .tb-cost td:nth-child(1){min-width:210px;}
+}
+/* 上面收掉的通路表欄位：點那一列往下展開就看得到（跟手機同一套，斷點要跟 JSX 的 tapCh 一致） */
+@media(min-width:601px) and (max-width:1150.98px){
+  .tb-ch .m-chev{display:inline-block;vertical-align:-3px;margin-left:4px;color:var(--t3);}
+  .tb-ch tr[tabindex]{cursor:pointer;}
+}
+@media(min-width:601px) and (max-width:960.98px){
+  .tb-ov .m-chev{display:inline-block;color:var(--t3);}
+  .tb-ov tr[tabindex]{cursor:pointer;}
+}
+@media(min-width:601px) and (max-width:1150.98px){
+  .m-chev.on{transform:rotate(180deg);}
+  .page-wrap .row-more>td:first-child{padding:8px 14px!important;background:var(--s2)!important;border-bottom:1px solid var(--s3);}
+  .rm-grid{font-size:16px;text-align:left;display:grid;grid-template-columns:1fr 1fr;gap:0 40px;}
+  .rm-grid>div{display:flex;justify-content:space-between;gap:12px;padding:5px 0;}
+  .rm-grid span{color:var(--t3);}
+  .rm-grid b{font-family:'JetBrains Mono',monospace;font-weight:700;}
+}
+@media(min-width:601px) and (max-width:760.98px){
+  .tb-ov td:first-child>div:first-child{flex-wrap:wrap;gap:2px 6px!important;}
+}
 /* ─── 行動版版面（≤600px）─────────────────────────────────────────
    老闆 2026-09-06：「手機不需要的可以省略，電腦版不動」。
    2026-12-22 改版：字放大、好按（照出貨KPI 新版的字級，顏色沿用這一套）。
@@ -1902,7 +2065,8 @@ function POSDashboard({
   /* 通路合計（只算勾選中的通路，與 KPI 同口徑） */
   const chTotal = sumPosChannels(data.channels.filter((c) => !c.excluded));
   /* 手機：通路拆解只留營收與淨利率，點那一列看其餘欄位 */
-  const narrow = useIsNarrow();
+  /* 通路拆解表：這個寬度以下會收欄，點列才有得看（斷點跟 CSS 的 .tb-ch 收欄一致） */
+  const tapCh = useIsNarrow("(max-width:1150.98px)");
   const [openCh, setOpenCh] = useState(null);
   /* 經銷·老客價底下拆兩行看來源（老闆 2026-10-26 零售付款的公版單改歸這裡）：只看不勾選、不進合計。
      本期有搬過來的公版單才拆（全是搬過來的時另一行 0 筆）；沒有就不多兩行 */
@@ -2469,7 +2633,7 @@ function POSDashboard({
                 return (
                   <React.Fragment key={c.key}>
                   <tr
-                    {...tapRow(narrow, openCh === c.key, () =>
+                    {...tapRow(tapCh, openCh === c.key, () =>
                       setOpenCh((p) => (p === c.key ? null : c.key))
                     )}
                     style={{
@@ -2565,7 +2729,7 @@ function POSDashboard({
                       {c.rev > 0 ? fmtP(c.invoiceRev / c.rev) : "—"}
                     </td>
                   </tr>
-                  {narrow && openCh === c.key && (
+                  {tapCh && openCh === c.key && (
                     <RowMore
                       span={10}
                       items={[
@@ -3195,6 +3359,8 @@ function OverviewDashboard({
   const isDark = theme === "dark";
   const narrow = useIsNarrow();
   /* 手機：六通路表只留營收與淨利率，點那一列看其餘欄位 */
+  /* 總覽六通路表：這個寬度以下會收欄，點列才有得看（斷點跟 CSS 的 .tb-ov 收欄一致） */
+  const tapCh = useIsNarrow("(max-width:960.98px)");
   const [openCh, setOpenCh] = useState(null);
   /* 圖表色塊（進度條、圓餅、圖例方塊、卡片左緣、長條、趨勢線）。深色這一組 2026-11-14 改版：
      彩度壓到 OKLCH C≈0.10、明度 0.58–0.66（比當文字用的 --accent 那組沉），在卡片底 #262624 上
@@ -3706,12 +3872,12 @@ function OverviewDashboard({
     ...posOthers.map((c) => ({ l: c.label, c: chColor(c), op: 1, v: c.rev || 0 })),
   ].filter((d) => d.v > 0);
   /* 手機不畫外圈標籤（字放大後左右會被切掉，下面的圖例本來就有每一項的佔比），環放大、
-     中間的合計用 16px（桌機維持 320×180 原尺寸） */
-  const pieW = narrow ? 220 : 320;
-  const pieH = narrow ? 196 : 180;
-  const pieIR = narrow ? 66 : 50;
-  const pieOR = narrow ? 94 : 74;
-  const pieCW = narrow ? 124 : 92;
+     中間的合計用 16px */
+  const pieW = narrow ? 220 : 420;
+  const pieH = narrow ? 196 : 230;
+  const pieIR = narrow ? 66 : 68;
+  const pieOR = narrow ? 94 : 98;
+  const pieCW = narrow ? 124 : 126;
   const RAD = Math.PI / 180;
   const renderPieLabel = ({ cx, cy, midAngle, outerRadius, percent, name }) => {
     if (narrow || !(percent >= 0.04)) return null;
@@ -3723,7 +3889,7 @@ function OverviewDashboard({
         x={x}
         y={y}
         fill="var(--t2)"
-        fontSize={10}
+        fontSize={14}
         fontWeight={700}
         fontFamily={mono}
         textAnchor={x > cx ? "start" : "end"}
@@ -3735,7 +3901,7 @@ function OverviewDashboard({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="ov-root" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {totalRev === 0 && (
         <div
           className="f0"
@@ -4082,7 +4248,7 @@ function OverviewDashboard({
                   style={{
                     position: "absolute",
                     left: pieW / 2 - pieCW / 2,
-                    top: pieH / 2 - (narrow ? 23 : 16),
+                    top: pieH / 2 - 23,
                     width: pieCW,
                     textAlign: "center",
                     pointerEvents: "none",
@@ -4644,7 +4810,7 @@ function OverviewDashboard({
                        不再整列 opacity 0.55（通路名只剩 1.7:1，幾乎看不到） */
                     <React.Fragment key={c.key}>
                     <tr
-                      {...tapRow(narrow, openCh === c.key, () =>
+                      {...tapRow(tapCh, openCh === c.key, () =>
                         setOpenCh((p) => (p === c.key ? null : c.key))
                       )}
                     >
@@ -4741,7 +4907,7 @@ function OverviewDashboard({
                         {empty || c.rev === 0 ? "—" : fmtP(c.invoiceRev / c.rev)}
                       </td>
                     </tr>
-                    {narrow && openCh === c.key && (
+                    {tapCh && openCh === c.key && (
                       <RowMore
                         span={8}
                         items={[
@@ -4769,7 +4935,7 @@ function OverviewDashboard({
       {/* ── 異常警示 ── */}
       {alerts.length > 0 && (
         <div
-          className="f2"
+          className="f2 ov-alert"
           style={{
             background: "var(--s1)",
             border: "1px solid var(--s3)",
@@ -4850,7 +5016,7 @@ function OverviewDashboard({
       {/* ── 月度趨勢 ── */}
       {trendData.length >= 1 && (
         <div
-          className="f3"
+          className="f3 ov-trend"
           style={{
             background: "var(--s1)",
             border: "1px solid var(--s3)",
@@ -4959,7 +5125,7 @@ function OverviewDashboard({
               </span>
             )}
           </div>
-          <ResponsiveContainer width="100%" height={narrow ? 230 : 180}>
+          <ResponsiveContainer width="100%" height={narrow ? 230 : 300}>
             <ComposedChart
               data={trendData}
               margin={{ top: 4, right: 16, left: -8, bottom: 4 }}
@@ -4972,7 +5138,7 @@ function OverviewDashboard({
               <XAxis
                 dataKey="label"
                 tick={{
-                  fontSize: narrow ? 14 : 10,
+                  fontSize: 14,
                   fill: "var(--t3)",
                   fontFamily: mono,
                   fontWeight: 600,
@@ -4982,7 +5148,7 @@ function OverviewDashboard({
                 dy={4}
               />
               <YAxis
-                tick={{ fontSize: narrow ? 14 : 10, fill: "var(--t3)", fontFamily: mono }}
+                tick={{ fontSize: 14, fill: "var(--t3)", fontFamily: mono }}
                 axisLine={false}
                 tickLine={false}
                 /* 單位用「萬」：以前是 3200k，要自己換算才知道是 320 萬（2026-11-12 掃描） */
@@ -5054,7 +5220,7 @@ function OverviewDashboard({
                               {e.name}
                             </span>
                             <span
-                              className="m-hide"
+                              className="m-hide tt-pct"
                               style={{
                                 fontSize: 10,
                                 fontWeight: 700,
@@ -5063,7 +5229,7 @@ function OverviewDashboard({
                                 background: "var(--s3)",
                                 padding: "1px 6px",
                                 borderRadius: 4,
-                                width: 46,
+                                width: 46, /* 電腦版字大，寬度由 .tt-pct 接手 */
                                 textAlign: "center",
                               }}
                             >
@@ -12190,6 +12356,7 @@ function ProfitCenter() {
               {/* Fee Params */}
               <div style={{ borderTop: "1px solid var(--s3)", paddingTop: 12 }}>
                 <div
+                  className="fp-h"
                   style={{
                     fontSize: 11,
                     fontWeight: 700,
@@ -12237,6 +12404,7 @@ function ProfitCenter() {
                     {snapParams.list.map((sp, i) => (
                       <div
                         key={i}
+                        className="snap-li"
                         style={{
                           fontSize: 10,
                           color: "var(--t2)",
@@ -12244,8 +12412,11 @@ function ProfitCenter() {
                           lineHeight: 1.8,
                         }}
                       >
-                        營業費 {pct(sp.opExpense)}・稅 {pct(sp.tax)}
-                        {snapParams.mixed ? `（${sp.count} 筆）` : ""}
+                        營業費 {pct(sp.opExpense)}
+                        <span className="snap-nb">
+                          ・稅 {pct(sp.tax)}
+                          {snapParams.mixed ? `（${sp.count} 筆）` : ""}
+                        </span>
                       </div>
                     ))}
                     {snapParams.nullCostCount > 0 && (
