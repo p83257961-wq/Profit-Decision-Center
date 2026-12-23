@@ -8984,61 +8984,166 @@ const detectReport = (head) => {
   if (has("交易號碼")) return "pos";
   return null;
 };
-/* 門市報表的資料到哪一天（交易明細看交易日期、訂單明細看訂單日期），讀不到回空字串 */
-const posLastDay = (rows) => {
-  const i = (rows?.[0] || []).findIndex((h) => /交易日期|訂單日期/.test(nzKey(h)));
-  if (i < 0) return "";
-  return rows.slice(1).reduce((m, r) => {
-    const d = normDate(safeText(r?.[i]));
-    return !d.startsWith("1970") && d > m ? d : m;
-  }, "");
+/* 報表是什麼時候匯出的：檔名有時間就用檔名（bestea_pos_orders_20261130150911842.xls），沒有就看檔案的修改時間 */
+const fileMade = (f) => {
+  const m = /20\d{12}/.exec(f?.name || "");
+  if (m) return m[0];
+  const d = new Date(f?.lastModified || 0);
+  return [
+    d.getFullYear(),
+    ...[d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()].map((n) =>
+      String(n).padStart(2, "0")
+    ),
+  ].join("");
 };
-/* 門市報表：是哪一份、有哪些單號 */
-const posFileInfo = (rows) => {
-  const h = (rows?.[0] || []).map(nzKey);
-  const i = h.findIndex((x) => x.includes("訂單號碼"));
-  const kind = h.some((x) => x.includes("商品名稱")) ? "orders" : "trans";
-  const ids = new Set(
-    (rows || [])
-      .slice(1)
-      .map((r) => safeText(r?.[i]).replace(/^#/, ""))
-      .filter(Boolean)
+/* 門市報表的欄名 → 程式裡的名字。同一欄在不同份可能叫「發票號碼」或「發票號碼 (台灣)」，都認成同一欄 */
+const POS_COLS = {
+  訂單號碼: "orderId",
+  交易號碼: "txId",
+  交易類別: "txType",
+  交易日期: "txDate",
+  訂單日期: "orderDate",
+  訂單狀態: "status",
+  付款方式: "payMethod",
+  訂單合計: "total",
+  /* 這一筆交易的金額（退貨列是負數）；「訂單合計」每一列都印整單總額（F10） */
+  交易金額: "txAmt",
+  交易備註: "remark",
+  銷售人員: "staff",
+  統一編號: "taxId",
+  發票號碼: "invoiceNo",
+  商品名稱: "prodName",
+  選項: "option",
+  商品結帳價: "price",
+  數量: "qty",
+};
+const posCol = (h) => {
+  const s = nzKey(h);
+  return (
+    Object.keys(POS_COLS).find((n) => (n === "選項" || n === "數量" ? s === n : s.includes(n))) || s
   );
-  return { kind, ids, day: posLastDay(rows) };
 };
-/* 一次放好幾份（或先前已留著一份）：單號重疊最多的兩份湊一對，依資料最後一天先後排。
-   以前照日期排、兩兩相接，兩個月的檔日期交錯時會配錯，前一個月整批沒進帳 */
-const pairPosFiles = (list) => {
-  const orders = list.filter((x) => x.kind === "orders");
-  const trans = list.filter((x) => x.kind === "trans");
-  const n = orders.map((o) => trans.map((x) => [...o.ids].filter((id) => x.ids.has(id)).length));
-  /* 挑「全部加起來重疊最多」的配法。一對一對挑最大的，訂單明細往前多抓一個月時會配錯 */
-  const memo = {};
-  const best = (i, used) => {
-    if (i === orders.length) return { n: 0, gap: 0, pairs: [] };
-    const key = `${i}|${used.join()}`;
-    if (memo[key]) return memo[key];
-    let top = null;
-    [...trans.keys(), -1].forEach((k) => {
-      if (k >= 0 && (!n[i][k] || used.includes(k))) return;
-      const r = best(i + 1, k < 0 ? used : [...used, k].sort((a, b) => a - b));
-      const hit = k < 0 ? 0 : n[i][k];
-      const sum = r.n + hit;
-      /* 重疊一樣多時，選兩份內容比較接近的（多出來的單比較少） */
-      const gap = r.gap + (k < 0 ? 0 : orders[i].ids.size + trans[k].ids.size - 2 * hit);
-      if (!top || sum > top.n || (sum === top.n && gap < top.gap))
-        top = { n: sum, gap, pairs: k < 0 ? r.pairs : [[orders[i], trans[k]], ...r.pairs] };
-    });
-    return (memo[key] = top);
-  };
-  const { pairs } = best(0, []);
-  const used = new Set(pairs.flat());
-  const day = (l) => l.map((x) => x.day).sort().pop() || "";
+/* 認一份門市報表：哪一種、有哪些單、資料從哪天到哪天。
+   key＝同一列在兩份檔裡怎麼對：訂單明細看訂單號碼；交易明細看交易號碼，沒有這欄就看單號＋類別＋日期＋金額 */
+const posFileInfo = (rows) => {
+  const cols = (rows?.[0] || []).map(posCol);
+  const at = (n) => cols.lastIndexOf(n);
+  const kind = at("商品名稱") > -1 ? "orders" : "trans";
+  const di = Math.max(at("交易日期"), at("訂單日期"));
+  const cell = (r, n) => safeText(r?.[at(n)]);
+  const oid = (r) => cell(r, "訂單號碼").replace(/^#/, "");
+  const date = (r) => normDate(safeText(r?.[di]));
+  const body = (rows || []).slice(1).filter(oid);
+  const dates = {};
+  body.forEach((r) => {
+    dates[oid(r)] = date(r);
+  });
   return {
-    pairs: pairs.sort((a, b) => day(a).localeCompare(day(b))),
-    rest: list.filter((x) => !used.has(x)).sort((a, b) => a.day.localeCompare(b.day)),
+    kind,
+    ok: body.length > 0 && (kind === "orders" || at("付款方式") > -1),
+    cols,
+    body,
+    ids: new Set(Object.keys(dates)),
+    dates,
+    days: body.map(date).filter((d) => !d.startsWith("1970")).sort(),
+    date,
+    oid,
+    key: (r, byTx) =>
+      kind === "orders"
+        ? oid(r)
+        : (byTx && cell(r, "交易號碼")) ||
+          [oid(r), cell(r, "交易類別"), date(r), cell(r, "交易金額")].join("|"),
   };
 };
+/* 同一種報表好幾份：合成一份，等於重新匯出一份日期完整的。同一筆好幾份都有，用後匯出的那份；
+   照日期排，同一張單的預訂列在前、結清列在後，付款方式才會留最後一次的 */
+const joinPosFiles = (files) => {
+  if (files.length < 2) return files[0]?.rows;
+  const list = [...files].sort((a, b) => a.made.localeCompare(b.made));
+  const byTx = list.every((x) => x.cols.includes("交易號碼"));
+  const last = new Map();
+  list.forEach((x) => x.body.forEach((r) => last.set(x.key(r, byTx), x)));
+  const cols = [...new Set(list.flatMap((x) => x.cols))];
+  return [
+    cols,
+    ...list
+      .flatMap((x) => {
+        const at = cols.map((c) => x.cols.lastIndexOf(c));
+        return x.body
+          .filter((r) => last.get(x.key(r, byTx)) === x)
+          .map((r) => [x.date(r), at.map((i) => (i < 0 ? "" : r[i] ?? ""))]);
+      })
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map((x) => x[1]),
+  ];
+};
+/* 這一批哪些可以匯、哪些要等另一半。files＝這次放的＋30 分鐘內放過的（used＝已經匯過）；
+   known(id, 種類)＝更早就匯過，已經有那一半
+   ・匯過的只拿來補「跟這次同一張單」的列，先放後放結果才一樣；商品已經在帳上、這次又沒有的
+     不用再補，免得舊檔蓋回去
+   ・交易明細：過半的單找得到商品，或跟某份訂單明細有同一張單、日期也重疊就匯；兩種各只有一份時放寬成有一項就匯
+   ・回傳的 hold 每份都留著，left＝none 還沒匯、part 匯了但還有兩成以上缺另一半（這兩種顯示在匯入框）、quiet 都齊了 */
+const planPosFiles = (files, known) => {
+  const of = (l, kind) => l.filter((x) => x.kind === kind);
+  const idsOf = (l) => new Set(l.flatMap((x) => [...x.ids]));
+  const hit = (x, set) => [...x.ids].filter((id) => set.has(id)).length;
+  /* 日期讀不到的（1970）分不出來，當成在範圍內 */
+  const inDays = (d, x) =>
+    !x.days.length || d.startsWith("1970") || (d >= x.days[0] && d <= x.days[x.days.length - 1]);
+  const meet = (a, b) =>
+    !a.days.length || !b.days.length || inDays(a.days[0], b) || inDays(b.days[0], a);
+  const fresh = files.filter((x) => !x.used);
+  const [T, O] = [of(fresh, "trans"), of(fresh, "orders")];
+  const newO = idsOf(O);
+  const near = (ids) =>
+    files
+      .filter((x) => x.used)
+      .map((x) => {
+        const body = x.body.filter((r) => {
+          const id = x.oid(r);
+          return ids.has(id) && (x.kind === "trans" || newO.has(id) || !known(id, "orders"));
+        });
+        return { ...x, body, rows: [x.rows[0], ...body], ids: new Set(body.map(x.oid)) };
+      })
+      .filter((x) => x.body.length);
+  const old = near(idsOf(fresh));
+  const allO = [...O, ...of(old, "orders")];
+  const oIds = idsOf(allO);
+  const bare = (x) => [...x.ids].filter((id) => !oIds.has(id) && !known(id, "orders")).length;
+  const pair = T.length === 1 && O.some((o) => hit(T[0], o.ids) || meet(o, T[0]));
+  const fit = T.filter(
+    (x) => pair || bare(x) * 2 <= x.ids.size || allO.some((o) => hit(x, o.ids) && meet(o, x))
+  );
+  const go = pair || fit.some((x) => hit(x, oIds)) ? fit : [];
+  /* 單號全在別份裡的（例如只有預訂那列）一起匯，列才不會少 */
+  const tIds = idsOf([...go, ...of(old, "trans")]);
+  const useT = T.filter((x) => go.includes(x) || hit(x, tIds) === x.ids.size);
+  const hitO = O.filter((x) => hit(x, tIds));
+  const useO = hitO.length || !pair ? hitO : O.filter((o) => meet(o, T[0]));
+  const use = [...useT, ...useO];
+  const all = [...use, ...near(idsOf(use))];
+  const done = files.filter((x) => x.used || use.includes(x));
+  const left = (x) => {
+    if (!done.includes(x)) return "none";
+    const other = x.kind === "trans" ? "orders" : "trans";
+    const have = idsOf(of(files, other));
+    /* 日期落在另一種報表裡卻對不到的不用等：訂單明細多半是還沒付款，交易明細多半是更早的預訂單 */
+    const lack = [...x.ids].filter(
+      (id) =>
+        !have.has(id) &&
+        !known(id, other) &&
+        !of(done, other).some((y) => inDays(x.dates[id], y))
+    );
+    return lack.length > x.ids.size * 0.2 ? "part" : "quiet";
+  };
+  return {
+    trans: use.length ? of(all, "trans") : [],
+    orders: use.length ? of(all, "orders") : [],
+    hold: files.map((x) => ({ ...x, used: done.includes(x), left: left(x) })),
+  };
+};
+/* 交易明細一列裡，預訂、結清各記各的那幾格 */
+const POS_PAY = ["payMethod", "staff", "invoiceNo", "taxId", "remark"];
 /* 訂單走到哪一步，數字大＝比較後面；不認得的狀態回 0（不拿來比） */
 const orderStage = (status) => {
   const s = safeText(status);
@@ -9079,6 +9184,11 @@ const impVal = (pf, o) =>
     : numOrZero(o.revenue) - (pf === "shopline" ? numOrZero(o.refunded) : 0);
 /* 合併前後比一次：新增幾張、更新幾張（內容真的有變的）、哪些舊單的營收變了（取消、退款、改金額） */
 const impDiff = (pf, prev, next, ids) => {
+  /* bk、pd 是門市預訂列、結清列的底稿，畫面上看不到，只差這個不算更新 */
+  const face = (o) => {
+    const { bk, pd, ...rest } = deepClean(o) || {};
+    return stableStringify(rest);
+  };
   const d = { add: 0, upd: 0, moved: [] };
   ids.forEach((id) => {
     const a = prev[id];
@@ -9086,7 +9196,7 @@ const impDiff = (pf, prev, next, ids) => {
       d.add++;
       return;
     }
-    if (stableStringify(deepClean(a)) !== stableStringify(deepClean(next[id]))) d.upd++;
+    if (face(a) !== face(next[id])) d.upd++;
     const from = impVal(pf, a);
     const to = impVal(pf, next[id]);
     if (Math.abs(from - to) >= 1)
@@ -9307,10 +9417,26 @@ function ProfitCenter() {
   const [posRecipes, setPosRecipes] = useState(() => gl(SK.posRecipes, {}));
   /* 泛稱品項成本率 { costKey: % }：見 posRatioUnit */
   const [posRatios, setPosRatios] = useState(() => gl(SK.posRatios, {}));
-  /* 門市匯入：兩份 xls 分次拖入，先進暫存區、湊齊再 join */
-  const posStage = useRef({ trans: null, orders: null });
-  /* 只到一份時顯示在匯入框上（posStage 是 ref，改了畫面不會動） */
+  /* 門市匯入：30 分鐘內放過的報表都留著（匯過的 left＝quiet），等另一半或當參考 */
+  const posHold = useRef([]);
+  const posNow = useRef(posOrders);
+  posNow.current = posOrders;
+  /* 還在等另一半的顯示在匯入框上（posHold 是 ref，改了畫面不會動）：先講還沒匯的，都匯了才講缺一部分的 */
   const [posWait, setPosWait] = useState(null);
+  const holdPos = useCallback((list) => {
+    posHold.current = list;
+    const by = (left) => list.filter((x) => x.left === left);
+    const show = by("none").length ? by("none") : by("part");
+    const range = (k) => {
+      const l = show.filter((x) => x.kind === k);
+      return l.length ? mdRange(l.flatMap((x) => x.days)) : null;
+    };
+    setPosWait(
+      show.length
+        ? { at: Math.min(...show.map((x) => x.at)), trans: range("trans"), orders: range("orders") }
+        : null
+    );
+  }, []);
   /* 上次匯入的結果，三平台各留一份，存這台電腦；impDone＝剛做完的那一批 */
   const [impLast, setImpLast] = useState(() => gl(SK.impLast, {}));
   const [impDone, setImpDone] = useState(null);
@@ -10735,123 +10861,41 @@ function ProfitCenter() {
   const posHeaderIdx = (head) => {
     const idx = {};
     head.forEach((h, i) => {
-      const t = safeText(h).replace(/\s/g, "");
-      if (t.includes("訂單號碼")) idx.orderId = i;
-      else if (t.includes("交易號碼")) idx.txId = i;
-      else if (t.includes("交易類別")) idx.txType = i;
-      else if (t.includes("交易日期")) idx.txDate = i;
-      else if (t.includes("訂單日期")) idx.orderDate = i;
-      else if (t.includes("訂單狀態")) idx.status = i;
-      else if (t.includes("付款方式")) idx.payMethod = i;
-      else if (t.includes("訂單合計")) idx.total = i;
-      /* 這一筆交易的金額（退貨列是負數）；「訂單合計」每一列都印整單總額（F10） */
-      else if (t.includes("交易金額")) idx.txAmt = i;
-      else if (t.includes("交易備註")) idx.remark = i;
-      else if (t.includes("銷售人員")) idx.staff = i;
-      else if (t.includes("統一編號")) idx.taxId = i;
-      else if (t.includes("發票號碼")) idx.invoiceNo = i;
-      else if (t.includes("商品名稱")) idx.prodName = i;
-      else if (t === "選項") idx.option = i;
-      else if (t.includes("商品結帳價")) idx.price = i;
-      else if (t === "數量") idx.qty = i;
+      const k = POS_COLS[posCol(h)];
+      if (k) idx[k] = i;
     });
     return idx;
   };
 
-  const processPOSParsed = (rows, fileName) => {
-    if (!Array.isArray(rows) || rows.length < 2) {
-      toast("這個檔案讀不到資料（空檔，或不是門市報表）", { type: "error" });
-      return;
-    }
-    /* 檔頭指紋：官網（送貨方式／購物車編號）與蝦皮（商品ID）報表丟到門市分頁要擋下來，
-       否則官網 CSV 會被當 POS 訂單明細暫存、甚至跟交易明細 join */
-    const rawHdr = (rows[0] || []).map((h) => safeText(h).replace(/\s/g, ""));
-    if (rawHdr.some((h) => h.includes("購物車編號") || h.includes("送貨方式"))) {
-      toast("這份是官網報表（有「送貨方式／購物車編號」欄），請切到官網分頁再匯入", {
-        type: "error",
-        duration: 8000,
-      });
-      return;
-    }
-    if (rawHdr.some((h) => h === "商品ID")) {
-      toast("這份是蝦皮報表（有「商品ID」欄），請切到蝦皮分頁再匯入", {
-        type: "error",
-        duration: 8000,
-      });
-      return;
-    }
-    const idx = posHeaderIdx(rows[0]);
-    const isTrans = idx.payMethod > -1 && idx.prodName === undefined;
-    const isOrders = idx.prodName > -1;
-    if (!isTrans && !isOrders) {
-      toast("認不出這份門市報表（需含「付款方式」或「商品名稱」欄）", {
-        type: "error",
-        duration: 7000,
-      });
-      return;
-    }
-    /* 暫存區跨分頁切換保留（切去官網看一眼再回來不會丟檔），但超過 30 分鐘的半份暫存視為過期：
-       避免隔天拿新匯出的一份去跟舊的一份 join */
-    const kind = isTrans ? "trans" : "orders";
-    const otherKey = isTrans ? "orders" : "trans";
-    const other = posStage.current[otherKey];
-    if (other && Date.now() - (other.at || 0) > POS_STAGE_TTL) {
-      posStage.current[otherKey] = null;
-      toast(
-        `先前收到的${POS_FILE[otherKey]}放超過 30 分鐘，已取消，請兩份一起再放一次`,
-        { type: "warning", duration: 7000 }
-      );
-    }
-    /* 門市少欄位以前完全不講：發票判定全變未開、數量全變 1 都看不出來 */
-    const colNotes = warnMissingCols(
-      isTrans
-        ? [
-            ["交易類別", idx.txType],
-            ["訂單狀態", idx.status],
-            ["付款方式", idx.payMethod],
-            ["訂單合計", idx.total],
-            ["交易備註", idx.remark],
-            ["統一編號", idx.taxId],
-            ["發票號碼", idx.invoiceNo],
-          ]
-        : [
-            ["訂單合計", idx.total],
-            ["訂單狀態", idx.status],
-            ["選項", idx.option],
-            ["商品結帳價", idx.price],
-            ["數量", idx.qty],
-          ],
-      rows[0],
-      `門市${POS_FILE[kind]}`
-    );
-    const again = !!posStage.current[kind];
-    const days = rows
-      .slice(1)
-      .map((r) => normDate(safeText(r?.[isTrans ? idx.txDate : idx.orderDate])))
-      .filter((d) => !d.startsWith("1970"))
-      .sort();
-    posStage.current[kind] = { rows, idx, at: Date.now(), days, colNotes };
-    const have = posStage.current;
-    if (!have.trans || !have.orders) {
-      /* 只到一份：狀態留在匯入框上（以前只有一則 6 秒的通知，之後看不出還在等） */
-      setPosWait({ kind, at: Date.now(), range: mdRange(days) });
-      impBatch.current.half = `${
-        again ? `這份也是門市${POS_FILE[kind]}，已換成新的` : `已收到門市${POS_FILE[kind]}`
-      }，還差${POS_FILE[otherKey]}`;
-      return;
-    }
-    /* 沒有同一張單、日期也完全錯開＝兩份不是同一段期間：留這次放的，繼續等另一份 */
-    const [a, b] = [posFileInfo(have.trans.rows), posFileInfo(have.orders.rows)];
-    const [p, q] = [have.trans.days, have.orders.days];
-    const apart = p.length > 0 && q.length > 0 && (p[p.length - 1] < q[0] || q[q.length - 1] < p[0]);
-    if (apart && ![...a.ids].some((id) => b.ids.has(id))) {
-      posStage.current = { trans: null, orders: null, [kind]: have[kind] };
-      setPosWait({ kind, at: Date.now(), range: mdRange(days) });
-      impBatch.current.half = `這份跟先前那份${POS_FILE[otherKey]}不是同一段日期，先留這份，還差${POS_FILE[otherKey]}`;
-      return;
-    }
-    setPosWait(null);
-    impBatch.current.half = null;
+  /* 門市匯入：兩種報表各自合成一份再對起來（planPosFiles 決定用哪幾份） */
+  const processPOSParsed = (tFiles, oFiles) => {
+    /* 少欄位以前完全不講：發票判定全變未開、數量全變 1 都看不出來。每份檔各自查，合起來會看不出誰少了 */
+    const part = (kind, files, need) => {
+      /* 重放一份都匯過的交易明細時，沒有訂單明細要讀（商品沿用帳上的） */
+      const rows = joinPosFiles(files) || [[]];
+      const lack = need.filter((n) => files.some((x) => !x.used && !x.cols.includes(n)));
+      return {
+        rows,
+        idx: posHeaderIdx(rows[0]),
+        colNotes: warnMissingCols(
+          lack.map((n) => [n, -1]),
+          rows[0],
+          `門市${POS_FILE[kind]}`
+        ),
+      };
+    };
+    const have = {
+      trans: part("trans", tFiles, [
+        "交易類別",
+        "訂單狀態",
+        "付款方式",
+        "訂單合計",
+        "交易備註",
+        "統一編號",
+        "發票號碼",
+      ]),
+      orders: part("orders", oFiles, ["訂單合計", "訂單狀態", "選項", "商品結帳價", "數量"]),
+    };
 
     /* 1) 交易明細 → 每張訂單的通路/發票/備註（結清為主、退貨標記） */
     const tIdx = have.trans.idx;
@@ -10889,10 +10933,9 @@ function ProfitCenter() {
         /* 還沒收款就取消的預訂單，退貨列金額是 0、狀態「已取消」：不讀狀態會被當成退 0 元，
            整張營收一直留在帳上 */
         if (safeText(r[tIdx.status]).includes("取消")) rec.cancelled = true;
-        if (tIdx.txAmt === undefined) refundNoTxAmt = true;
-        const amt = Math.abs(
-          numOrZero(r[tIdx.txAmt !== undefined ? tIdx.txAmt : tIdx.total])
-        );
+        const noAmt = !safeText(r[tIdx.txAmt]);
+        if (noAmt) refundNoTxAmt = true;
+        const amt = Math.abs(numOrZero(r[noAmt ? tIdx.total : tIdx.txAmt]));
         /* 以交易號碼為鍵記每一筆退貨：重疊的匯出窗口重複出現同一列不重算，
            不同月份的兩次部分退貨則會相加（複審 A4）。沒有交易號碼才直接累加 */
         const txKey = tIdx.txId !== undefined ? safeText(r[tIdx.txId]) : "";
@@ -10910,6 +10953,11 @@ function ProfitCenter() {
       /* 通路標記跟付款工具分開記：預訂列選了「經銷／合作／企業…」、結清改用轉帳或現金時，
          以前最後一列蓋掉前一列，35,000 的經銷單被記成現場零售（2026-09-23 盤查 F03）。
          非退貨列裡第一個非零售的通路標記優先；付款方式照舊存最後一列（明細顯示用） */
+      const side = txType.includes("預訂") ? "bk" : "pd";
+      rec[side] = rec[side] || {};
+      POS_PAY.forEach((k) => {
+        rec[side][k] = safeText(r[tIdx[k]]) || rec[side][k] || "";
+      });
       const pcRow = posChannelOf(safeText(r[tIdx.payMethod]));
       if (pcRow !== "retail" && !rec.chan) rec.chan = pcRow;
       rec.payMethod = safeText(r[tIdx.payMethod]) || rec.payMethod;
@@ -11002,7 +11050,9 @@ function ProfitCenter() {
       const netTotal = grossTotal - (h.refundAmt || 0);
       const fullRefund = h.refunded && (netTotal <= 0 || !!h.cancelled);
       const partialRefund = h.refunded && !fullRefund;
-      const st = `${b?.status || h.status}${
+      /* 兩份不是同一天匯的，狀態看走得比較後面的那份 */
+      const hs = h.cancelled ? "已取消" : h.status;
+      const st = `${b && orderStage(b.status) >= orderStage(hs) ? b.status : hs || b?.status || ""}${
         fullRefund ? " 已退款" : partialRefund ? " 含部分退貨" : ""
       }`;
       newOrders[oid] = {
@@ -11023,6 +11073,8 @@ function ProfitCenter() {
         /* 退款前的整單金額：merge 時要跟舊單的退款合併重算（存檔前會刪掉） */
         _gross: grossTotal,
         _cancelled: !!h.cancelled,
+        _bk: h.bk,
+        _pd: h.pd,
         items: b ? b.items : [],
       };
     });
@@ -11072,7 +11124,7 @@ function ProfitCenter() {
       if (!rec.prev) rec.prev = p;
       const merged = { ...p };
       Object.values(newOrders).forEach((o0) => {
-        const { _gross, _cancelled, ...o1 } = o0;
+        const { _gross, _cancelled, _bk, _pd, ...o1 } = o0;
         let o = o1;
         const old = merged[o.orderId];
         rec.ids.add(o.orderId);
@@ -11159,13 +11211,33 @@ function ProfitCenter() {
           });
           next = { ...next, channel: old.channel, hasInvoice: inv2.has, invoiceSrc: inv2.src };
         }
+        const stale =
+          !!old &&
+          !dead &&
+          isStaleRow({ status: stripRef(old.status) }, { status: stripRef(o1.status) });
+        /* 預訂、結清兩列常分在兩個月的報表：各記各的、各用最後一次匯到的，結清有寫的為準、空的用預訂那列補，
+           跟一次匯完整的一樣。只有結清列、也已完成的單不用記。先前沒分開記的，還沒完成就當預訂列、完成了就當結清列 */
+        {
+          const was = old && Object.fromEntries(POS_PAY.map((k) => [k, old[k] || ""]));
+          const split = !!(old?.bk || old?.pd);
+          const open = !!old && !/已完成|取消|已退款/.test(String(old.status || ""));
+          const had = split ? old : { bk: open ? was : null, pd: open ? null : was };
+          const [a, z] = stale ? [had, { bk: _bk, pd: _pd }] : [{ bk: _bk, pd: _pd }, had];
+          const [bk, pd] = [a.bk || z.bk, a.pd || z.pd];
+          const both = Object.fromEntries(POS_PAY.map((k) => [k, pd?.[k] || bk?.[k] || ""]));
+          const inv = posInvoiceOf({ ...both, channel: next.channel });
+          next = {
+            ...next,
+            ...both,
+            hasInvoice: inv.has,
+            invoiceSrc: inv.src,
+            ...(bk ? { bk } : {}),
+            ...(pd && (bk || !/已完成/.test(String(o1.status))) ? { pd } : {}),
+          };
+        }
         /* 選到之前下載的舊檔（官網、蝦皮同一套）：已完成的不退回未收款，收款方式、發票、金額都留手上這張；
            日期照上面的規則、缺的明細照補、退款取多的那次 */
-        if (
-          old &&
-          !dead &&
-          isStaleRow({ status: stripRef(old.status) }, { status: stripRef(o1.status) })
-        ) {
+        if (stale) {
           rec.stale.add(o.orderId);
           /* 金額用手上那張自己的算：舊檔的整單金額可能是改價前的。整張退款、取消的照留 */
           const full = impDead("pos", old);
@@ -11176,6 +11248,11 @@ function ProfitCenter() {
           const keep = {
             ...next,
             ...old,
+            ...Object.fromEntries(
+              [...POS_PAY, "hasInvoice", "invoiceSrc", "bk", "pd"]
+                .filter((k) => next[k] !== undefined)
+                .map((k) => [k, next[k]])
+            ),
             date: next.date,
             items: old.items?.length ? old.items : next.items,
             refunds: next.refunds,
@@ -11211,14 +11288,13 @@ function ProfitCenter() {
     });
 
     Object.values(newOrders).forEach((o) => rec.dates.push(String(o.date)));
-    posStage.current = { trans: null, orders: null };
     /* 雲端先前已有明細的不算「沒對到」：合併會沿用舊明細（posSplitOrphans 說明） */
     const { kept: orphanKept, missing: orphanMissing } = posSplitOrphans(
       orphanTrans,
       posOrders,
       refundOnlyIds
     );
-    const oDays = have.orders.days || [];
+    const oDays = posFileInfo(have.orders.rows).days;
     const autoN = Object.keys(autoR).length;
     /* 合併完才回答：partialIds、noDateIds、keptLockedMonth 都在 updater 裡收，
        「沿用明細」那句也要看合併後還是不是有效單（整張退款的不能說毛利照算） */
@@ -11228,7 +11304,11 @@ function ProfitCenter() {
       /* 同一批前面那個月的報表已經帶到明細的，也算沿用、不算缺 */
       const got = (id) => !!orders[id]?.items?.length;
       const keptOk = [...orphanKept, ...orphanMissing.filter(got)].filter(
-        (id) => !impDead("pos", orders[id])
+        /* 還沒收款的、之前就完成的（重匯同一份）都不算這次付款 */
+        (id) =>
+          !impDead("pos", orders[id]) &&
+          /已完成/.test(orders[id]?.status || "") &&
+          !/已完成/.test(rec.prev?.[id]?.status || "")
       );
       return [
         ...(have.trans.colNotes || []),
@@ -11338,52 +11418,53 @@ function ProfitCenter() {
       }
       const run = (x) => {
         try {
-          if (x.pf === "pos") processPOSParsed(x.rows, x.f.name);
-          else if (x.pf === "shopline") processSLParsed(x.rows);
+          if (x.pf === "shopline") processSLParsed(x.rows);
           else processSPParsed(x.rows);
         } catch (err) {
           bad(x.f, err);
         }
       };
       got.filter((x) => x.pf !== "pos").forEach(run);
-      /* 門市要兩份湊一對；先前單獨放過、還在等的那一份也一起配（排最後，重疊一樣多時用這次放的） */
-      const stage = posStage.current;
-      const held = ["trans", "orders"]
-        .filter((k) => stage[k] && Date.now() - (stage[k].at || 0) <= POS_STAGE_TTL)
-        .map((k) => ({ held: k, ...posFileInfo(stage[k].rows) }));
-      const { pairs, rest } = pairPosFiles([
-        ...got.filter((x) => x.pf === "pos").map((x) => ({ ...x, ...posFileInfo(x.rows) })),
-        ...held,
-      ]);
-      /* 這一對自己配自己：先清掉留著的，不然會錯開一格 */
-      const load = (two) => {
-        posStage.current = { trans: null, orders: null };
-        const h = two.find((x) => x.held);
-        if (h) posStage.current[h.held] = stage[h.held];
-        setPosWait(null);
-        two.filter((x) => !x.held).forEach(run);
-      };
-      pairs.forEach(load);
-      /* 配成一對、真的入帳的單。還有兩成以上沒入帳的檔才需要等另一半（少數沒付款的單不用等） */
-      const done = new Set(pairs.flatMap(([o, x]) => [...o.ids].filter((id) => x.ids.has(id))));
-      const waits = (x) => [...x.ids].filter((id) => !done.has(id)).length > x.ids.size * 0.2;
-      rest
-        .filter((x) => !x.held)
-        .forEach((x) => {
-          /* 訂單明細跨兩個月、已經配給另一份交易明細：再拿來配一次（重複匯入不會重複算） */
-          const hit = (o) => [...x.ids].filter((id) => o.ids.has(id)).length;
-          const mate =
-            x.kind === "trans" &&
-            pairs.map(([o]) => o).filter(hit).sort((a, b) => hit(b) - hit(a))[0];
-          if (mate) load([mate, x]);
-          else if (!pairs.length || !x.ids.size || waits(x)) run(x);
+      /* 門市要交易明細＋訂單明細；先前單獨放過、還在等的也一起算 */
+      const now = Date.now();
+      const fresh = got
+        .filter((x) => x.pf === "pos")
+        .map((x) => ({ ...x, ...posFileInfo(x.rows), made: fileMade(x.f), at: now }))
+        .filter((x) => {
+          if (!x.ok)
+            toast(
+              x.body.length
+                ? `認不出「${x.f.name}」是哪一種門市報表（需含「付款方式」或「商品名稱」欄）`
+                : `「${x.f.name}」讀不到資料（空檔，或不是門市報表）`,
+              { type: "error", duration: 8000 }
+            );
+          return x.ok;
         });
-      /* 先前留著的那份這次沒配到：放回去繼續等，不要無聲清掉 */
-      const left = pairs.length ? rest.find((x) => x.held) : null;
-      if (left && waits(left) && !posStage.current.trans && !posStage.current.orders) {
-        const s0 = stage[left.held];
-        posStage.current = { ...posStage.current, [left.held]: s0 };
-        setPosWait({ kind: left.held, at: s0.at, range: mdRange(s0.days) });
+      if (fresh.length) {
+        const held = posHold.current.filter((x) => now - x.at <= POS_STAGE_TTL);
+        if (posHold.current.some((x) => x.left === "none" && !held.includes(x)))
+          toast("先前收到的門市報表放超過 30 分鐘，已取消，請跟另一半一起再放一次", {
+            type: "warning",
+            duration: 8000,
+          });
+        const { trans, orders, hold } = planPosFiles([...held, ...fresh], (id, half) =>
+          half === "orders" ? posNow.current[id]?.items?.length > 0 : !!posNow.current[id]
+        );
+        if (trans.length) {
+          try {
+            processPOSParsed(trans, orders);
+          } catch (err) {
+            bad({ name: [...trans, ...orders].map((x) => x.f.name).join("、") }, err);
+          }
+        }
+        holdPos(hold);
+        const idle = hold.filter((x) => x.left === "none");
+        const kinds = [...new Set(idle.map((x) => x.kind))];
+        if (idle.some((x) => x.at === now))
+          impBatch.current.half =
+            kinds.length > 1
+              ? "門市的交易明細跟訂單明細不是同一段日期，兩份都先留著，還差各自的另一半"
+              : `已收到門市${POS_FILE[kinds[0]]}，還差${POS_FILE[kinds[0] === "trans" ? "orders" : "trans"]}`;
       }
       const batch = impBatch.current;
       impBatch.current = { recs: {}, half: null };
@@ -11475,12 +11556,12 @@ function ProfitCenter() {
   /* 門市只到一份，等超過 30 分鐘就收掉，免得隔天拿新的一份去配舊的 */
   useEffect(() => {
     if (!posWait) return undefined;
-    const t = setTimeout(() => {
-      posStage.current = { trans: null, orders: null };
-      setPosWait(null);
-    }, Math.max(0, posWait.at + POS_STAGE_TTL - Date.now()));
+    const t = setTimeout(
+      () => holdPos(posHold.current.filter((x) => Date.now() - x.at < POS_STAGE_TTL)),
+      Math.max(0, posWait.at + POS_STAGE_TTL - Date.now())
+    );
     return () => clearTimeout(t);
-  }, [posWait]);
+  }, [posWait, holdPos]);
   const goFixCost = (pf, ym) => {
     pickMonth(ym);
     goTo(pf, "miss");
@@ -15124,14 +15205,23 @@ function ProfitCenter() {
                   {impBusy
                     ? "讀取中…"
                     : posWait
-                    ? `還差門市${POS_FILE[posWait.kind === "trans" ? "orders" : "trans"]}`
+                    ? posWait.trans !== null && posWait.orders !== null
+                      ? "門市兩份日期不同"
+                      : `還差門市${POS_FILE[posWait.trans !== null ? "orders" : "trans"]}`
                     : "匯入報表"}
                 </div>
                 <div style={{ fontSize: 10, color: "var(--t3)", marginTop: 2 }}>
                   {posWait
-                    ? `✓ ${POS_FILE[posWait.kind]}已收到${
-                        posWait.range ? `（${posWait.range}）` : ""
-                      }`
+                    ? ["trans", "orders"]
+                        .filter((k) => posWait[k] !== null)
+                        .map((k) => (
+                          <div key={k}>
+                            {`✓ ${POS_FILE[k]}已收到`}
+                            {posWait[k] && (
+                              <span style={{ display: "inline-block" }}>{`（${posWait[k]}）`}</span>
+                            )}
+                          </div>
+                        ))
                     : "三平台報表可以一起拖進來"}
                 </div>
                 {isPOS && !posWait && (
@@ -15143,10 +15233,7 @@ function ProfitCenter() {
               {posWait && (
                 <Btn
                   className="imp-res"
-                  onClick={() => {
-                    posStage.current = { trans: null, orders: null };
-                    setPosWait(null);
-                  }}
+                  onClick={() => holdPos([])}
                   style={{ justifyContent: "center", fontSize: 10 }}
                 >
                   取消等待
