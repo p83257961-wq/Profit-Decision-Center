@@ -3034,7 +3034,7 @@ function POSDashboard({
       }, 700);
     }
     onFocusDone?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line
   }, [focusReq]);
   /* 訂單表的捲動框：換頁、換排序、搜尋後回到第一筆；點開的明細捲進看得到的地方 */
   const ordBox = useRef(null);
@@ -11573,7 +11573,7 @@ function ProfitCenter() {
     if (impDone.half) toast(impDone.half, { duration: 6000 });
     if (stay !== platform) setPlatform(stay);
     // 只在一批匯入做完時跑一次，用的是合併後那一輪的資料
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line
   }, [impDone]);
 
   /* ─── Shopline Data Processing ────────────────────────────── */
@@ -13928,7 +13928,7 @@ function ProfitCenter() {
       setPosFocus({ view: to, q: opt.q || "" });
     else if (to === "loss") showLoss(opt.q || "");
     else window.scrollTo(0, 0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line
   }, [platform, jump]);
 
   /* 只看虧損：勾起來先看虧最多的，取消就回到日期新到舊（跟門市那張表同一套） */
