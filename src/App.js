@@ -48,6 +48,7 @@ import {
   PieChart as RPieChart,
   Pie,
   Cell,
+  ReferenceArea,
 } from "recharts";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
@@ -334,6 +335,7 @@ const SK = {
   posRatios: "upc_pos_ratios_v1",
   posIncluded: "upc_pos_included_v1",
   theme: "upc_theme_v1",
+  impLast: "upc_import_last_v1",
 };
 
 /* ─── Utility Functions ────────────────────────────────────────── */
@@ -477,6 +479,29 @@ const deepClean = (o) => {
   }
   return o === undefined ? undefined : o;
 };
+/* 設定（成本／配方／原料／分潤…）逐鍵合併：別台的設定送到時，這台還沒存出去的那幾格不能被整包蓋掉。
+   base＝上次跟雲端一致的內容。本機這一格跟 base 一樣（沒改過）→用雲端的；改過（含刪掉）→留本機的。
+   兩邊都改了同一格、而且改得不一樣，才呼叫 onHit。本機完全沒改就直接回傳雲端那份 */
+const mergeMeta = (base, local, cloud, onHit) => {
+  if (!base) return cloud;
+  const same = (a, b) => a === b || stableStringify(a) === stableStringify(b);
+  if (Array.isArray(cloud) || Array.isArray(local)) {
+    if (same(local, base) || same(local, cloud)) return cloud;
+    if (!same(cloud, base) && onHit) onHit("");
+    return local;
+  }
+  const out = { ...cloud };
+  let dirty = false;
+  new Set([...Object.keys(base), ...Object.keys(local || {})]).forEach((k) => {
+    const mine = local?.[k];
+    if (same(mine, base[k]) || same(mine, cloud[k])) return;
+    dirty = true;
+    if (!same(cloud[k], base[k]) && onHit) onHit(k);
+    if (mine === undefined) delete out[k];
+    else out[k] = mine;
+  });
+  return dirty ? out : cloud;
+};
 const parseCSV = (text) => {
   let p = "",
     row = [""],
@@ -511,6 +536,8 @@ const commKey = (yr, mo) =>
 /* 月份是否與自訂區間重疊（自訂區間的月費用以整月計） */
 const ymOverlaps = (ym, range) => {
   if (!range) return true;
+  /* 起訖填反＝沒有任何一天，分潤也不扣（以前 0 筆訂單卻顯示虧損） */
+  if (range.from && range.to && range.from > range.to) return false;
   const start = `${ym}-01`,
     end = `${ym}-31`;
   if (range.from && end < range.from) return false;
@@ -601,31 +628,45 @@ const buildUsage = (orders) => {
 /* 按月費用（分潤）更新：空值＝刪除該月 key */
 /* 月表逐日累計：還沒過完的月份做環比／同比、月中 run-rate 時，
    基期要取「同一天數」而不是整月（2026-09-23 盤查 F17／F18）。byDay 的鍵是 "01"～"31" */
-const addDay = (m, date, rev, net) => {
+const addDay = (m, date, rev, net, more) => {
   const dd = String(date || "").substring(8, 10);
   if (dd.length !== 2) return;
   const t = m.byDay[dd] || (m.byDay[dd] = { rev: 0, net: 0 });
   t.rev += rev;
   t.net += net;
+  /* more＝商品成本、贈品、通路費…（「淨利率差在哪」用）：跟著同一天累計，當月比同天數才切得到 */
+  Object.entries(more || {}).forEach(([k, v]) => {
+    t[k] = (t[k] || 0) + v;
+  });
 };
 const sumDays = (m, uptoDay) => {
   if (!m || !m.byDay) return null;
-  let rev = 0,
-    net = 0;
+  const s = { rev: 0, net: 0 };
   Object.entries(m.byDay).forEach(([d, v]) => {
-    if (Number(d) <= uptoDay) {
-      rev += v.rev;
-      net += v.net;
-    }
+    if (Number(d) > uptoDay) return;
+    Object.keys(v).forEach((k) => {
+      s[k] = (s[k] || 0) + v[k];
+    });
   });
-  return { rev, net };
-};
-/* 同天數加總並把整月分潤按天數比例扣掉，跟整月、跟 Hero 同一個「分潤後」口徑（複審 B2） */
-const sumDaysNet = (m, ym, uptoDay) => {
-  const s = sumDays(m, uptoDay);
-  if (s && m.comm) s.net -= (m.comm * uptoDay) / daysInYm(ym);
   return s;
 };
+/* 同天數加總並扣掉整月分潤：本期跟頁首大字是同一個數，基期也扣整月，兩邊才能比。
+   以前按天數比例扣，同一頁會出現兩個不同的淨利率 */
+const sumDaysNet = (m, uptoDay) => {
+  const s = sumDays(m, uptoDay);
+  if (s && m.comm !== undefined) {
+    s.comm = m.comm;
+    s.net -= m.comm;
+  }
+  return s;
+};
+/* 分潤多半月底才填：這個月還沒填、基期有填時，基期也先不扣，免得看起來像進步 */
+const sameComm = (cur, prev) =>
+  cur && prev && cur.comm === undefined && prev.comm
+    ? { ...prev, net: prev.net + prev.comm, comm: undefined, noComm: true }
+    : prev;
+/* 整月：營收與淨利用月表原值，成本等細項從逐日加回來 */
+const monthAll = (m) => (m ? { ...sumDays(m, 31), ...m } : null);
 const maxDayOf = (m) =>
   m && m.byDay ? Math.max(0, ...Object.keys(m.byDay).map(Number)) : 0;
 const daysInYm = (ym) =>
@@ -633,11 +674,14 @@ const daysInYm = (ym) =>
 
 const monthlyUpd = (setter, key, value) =>
   setter((prev) => {
+    /* 值沒變就回傳原物件：點進去沒改就離開，以前也會讓全部訂單重算一次、燈閃「待同步」 */
     if (value === "" || value === null || value === undefined) {
+      if (!(key in prev)) return prev;
       const n = { ...prev };
       delete n[key];
       return n;
     }
+    if (prev[key] === Number(value)) return prev;
     return { ...prev, [key]: Number(value) };
   });
 /* 輸入防抖：搜尋框用，避免每個按鍵觸發全表過濾 */
@@ -732,6 +776,11 @@ const CSS = `
 ::-webkit-scrollbar{width:4px;height:4px;}
 ::-webkit-scrollbar-track{background:transparent;}
 ::-webkit-scrollbar-thumb{background:var(--s4);border-radius:99px;}
+/* 電腦：捲軸 4px 滑鼠抓不到，加寬到 12px，把手留邊看起來一樣細（2026-12-23 全掃 D-23）；手機不變 */
+@media(min-width:601px){
+  ::-webkit-scrollbar{width:12px;height:12px;}
+  ::-webkit-scrollbar-thumb{border:3px solid transparent;background-clip:content-box;min-height:40px;}
+}
 @keyframes fadeUp{from{opacity:0;transform:translateY(16px);}to{opacity:1;transform:translateY(0);}}
 @keyframes spin{to{transform:rotate(360deg);}}
 @keyframes toastIn{from{opacity:0;transform:translateX(100%);}to{opacity:1;transform:translateX(0);}}
@@ -755,16 +804,17 @@ const CSS = `
 @media(max-width:1100.98px){.g4{grid-template-columns:repeat(2,minmax(0,1fr));}.g3{grid-template-columns:repeat(2,minmax(0,1fr));}}
 /* 1024 左右的視窗：訂單表先收掉次要欄，淨利不用右滑才看得到 */
 @media(min-width:601px) and (max-width:1100.98px){
-  .tb-ord-sl th:nth-child(3),.tb-ord-sl td:nth-child(3),.tb-ord-sl th:nth-child(4),.tb-ord-sl td:nth-child(4){display:none;}
+  /* 官網 2026-12-23 加了「商品」欄（第 2 欄），後面的欄位整排往後移一格，跟蝦皮同一套 */
+  .tb-ord-sl th:nth-child(4),.tb-ord-sl td:nth-child(4),.tb-ord-sl th:nth-child(5),.tb-ord-sl td:nth-child(5){display:none;}
   .tb-ord-sp th:nth-child(4),.tb-ord-sp td:nth-child(4),.tb-ord-sp th:nth-child(5),.tb-ord-sp td:nth-child(5){display:none;}
   .tb-ord-sl,.tb-ord-sp{min-width:0!important;}
-  .tb-ord-sp td:nth-child(2)>div{max-width:140px!important;}
+  .tb-ord-sl td:nth-child(2)>div,.tb-ord-sp td:nth-child(2)>div{max-width:140px!important;}
 }
 /* 門市表欄多（minWidth 900）；1101 起九欄都留（2026-12-22 直立螢幕跟主螢幕同一套），這裡只管 1100 以下；商品欄內層 div 也要壓，只壓 td 壓不住 nowrap 的內容寬（2026-11-04 複審） */
 @media(min-width:601px) and (max-width:1100.98px){
   .tb-ord th:nth-child(4),.tb-ord td:nth-child(4),.tb-ord th:nth-child(6),.tb-ord td:nth-child(6){display:none;}
   .tb-ord{min-width:0!important;}
-  .tb-ord td:nth-child(3)>div{max-width:130px!important;}
+  .tb-ord td:nth-child(3)>div{max-width:114px!important;}
 }
 /* 1100 以下側欄還在、表格更窄：門市再收毛利欄（開單異常 ⚠ 改顯示在淨利欄，同手機） */
 @media(min-width:601px) and (max-width:1100.98px){
@@ -799,9 +849,9 @@ const CSS = `
   .tb-ch td:nth-child(2){white-space:normal!important;}
   /* 門市／蝦皮訂單表：內距 14→8、商品欄再收一點，淨利欄不出框；門市再收發票欄
      （同手機：點開明細的稅賦行看得到已開／未開票），表頭不折行（「最終淨利」「發票」以前會被折成兩行） */
-  .tb-ord th,.tb-ord td,.tb-ord-sp th,.tb-ord-sp td{padding-left:8px!important;padding-right:8px!important;}
+  .tb-ord th,.tb-ord td,.tb-ord-sp th,.tb-ord-sp td,.tb-ord-sl th,.tb-ord-sl td{padding-left:8px!important;padding-right:8px!important;}
   .tb-ord td:nth-child(3)>div{max-width:110px!important;}
-  .tb-ord-sp td:nth-child(2)>div{max-width:120px!important;}
+  .tb-ord-sl td:nth-child(2)>div,.tb-ord-sp td:nth-child(2)>div{max-width:120px!important;}
   .tb-ord th:nth-child(9),.tb-ord td:nth-child(9){display:none;}
   .tb-ord th,.tb-ord-sp th,.tb-ord-sl th{white-space:nowrap;}
 }
@@ -818,7 +868,7 @@ const CSS = `
 @media(min-width:601px) and (max-width:760.98px){
   .tb-ov{min-width:0!important;}
   .tb-ov th,.tb-ov td{padding-left:6px!important;padding-right:6px!important;}
-  .tb-ov th:nth-child(4),.tb-ov td:nth-child(4),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(8),.tb-ov td:nth-child(8){display:none;}
+  .tb-ov th:nth-child(3),.tb-ov td:nth-child(3),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(6),.tb-ov td:nth-child(6),.tb-ov th:nth-child(9),.tb-ov td:nth-child(9){display:none;}
   .tb-ov td:first-child{min-width:110px!important;}
 }
 @media(max-width:600.98px){.app-header{position:static!important;}}
@@ -890,6 +940,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .side-sticky{top:76px!important;}
   /* ── 主卡 ── */
   [data-theme] .hx-k{font-size:16px!important;}
+  [data-theme] b.ov-rev{font-size:22px!important;}
   [data-theme] .wf-cell>div:first-child{font-size:15px!important;}
   [data-theme] .wf-num{font-size:clamp(20px,1.5vw,26px)!important;}
   [data-theme] .kpi-num{font-size:clamp(24px,2.1vw,36px)!important;}
@@ -918,7 +969,10 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .snap-li{font-family:inherit!important;white-space:nowrap;}
   /* 成本表右邊有空位，品名多露一點 */
   .tb-cost td:nth-child(1){max-width:min(560px,calc(100vw - 1120px))!important;}
-  .tb-ord td:nth-child(3)>div{max-width:min(300px,calc(100vw - 1330px))!important;}
+  .tb-ord td:nth-child(3){max-width:none!important;}
+  .tb-ord td:nth-child(3)>div{max-width:min(380px,calc(100vw - 1330px))!important;}
+  /* 官網、蝦皮的商品欄在主螢幕也放寬（以前蝦皮固定 200px，拿掉店名後只看得到兩個字） */
+  .tb-ord-sl td:nth-child(2)>div,.tb-ord-sp td:nth-child(2)>div{max-width:min(600px,calc(100vw - 1330px))!important;}
 }
 /* 1101 以上（主螢幕與直立螢幕）：圓環同一排、兩塊並排 */
 @media(min-width:1101px){
@@ -953,12 +1007,17 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .sync-dot .m-hide{display:none;}
   .tb-ov{min-width:0!important;}
   .tb-ov th,.tb-ov td{padding-left:6px!important;padding-right:6px!important;}
-  .tb-ov th:nth-child(4),.tb-ov td:nth-child(4),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(8),.tb-ov td:nth-child(8){display:none;}
+  .tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(6),.tb-ov td:nth-child(6),.tb-ov th:nth-child(9),.tb-ov td:nth-child(9){display:none;}
   .tb-ch th:nth-child(4),.tb-ch td:nth-child(4),.tb-ch th:nth-child(5),.tb-ch td:nth-child(5){display:none;}
   .tb-cost th,.tb-cost td{padding-left:4px!important;padding-right:4px!important;}
   .tb-cost td:nth-child(1)>div{white-space:normal!important;}
-  .tb-ord th,.tb-ord td,.tb-ord-sp th,.tb-ord-sp td{padding-left:5px!important;padding-right:5px!important;}
-  .tb-ord td:nth-child(3)>div,.tb-ord-sp td:nth-child(2)>div{max-width:90px!important;}
+  .tb-ord th,.tb-ord td,.tb-ord-sp th,.tb-ord-sp td,.tb-ord-sl th,.tb-ord-sl td{padding-left:5px!important;padding-right:5px!important;}
+  .tb-ord td:nth-child(3)>div,.tb-ord-sl td:nth-child(2)>div,.tb-ord-sp td:nth-child(2)>div{max-width:90px!important;}
+}
+/* 601–680：三張訂單表都多了商品欄，毛利再收掉，淨利不用右滑（點那一列看得到毛利） */
+@media(min-width:601px) and (max-width:680.98px){
+  .tb-ord-sl th:nth-child(6),.tb-ord-sl td:nth-child(6),.tb-ord-sp th:nth-child(6),.tb-ord-sp td:nth-child(6){display:none;}
+  .tb-ord td:nth-child(3)>div{max-width:66px!important;}
 }
 /* 通路名稱與「老闆關係單」放不下時標籤換到下一行，讓位給金額 */
 @media(min-width:601px) and (max-width:1439.98px){
@@ -976,8 +1035,8 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 }
 /* 1101–1499：品名改成最多兩行（只露一行時，蝦皮的品名會只剩店名，看不出是哪一款） */
 @media(min-width:1101px) and (max-width:1499.98px){
-  .tb-cost td:nth-child(1)>div:first-child,.tb-ord-sp td:nth-child(2)>div{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.4;}
-  .tb-ord-sp td:nth-child(2)>div{max-width:320px!important;}
+  .tb-cost td:nth-child(1)>div:first-child,.tb-ord-sl td:nth-child(2)>div:first-child,.tb-ord-sp td:nth-child(2)>div:first-child{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.4;}
+  .tb-ord-sl td:nth-child(2)>div,.tb-ord-sp td:nth-child(2)>div{max-width:320px!important;}
   .tb-ord th,.tb-ord td:nth-child(9){white-space:nowrap;}
 }
 @media(min-width:1001px) and (max-width:1100.98px){
@@ -1013,6 +1072,10 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
    --d 是「離主螢幕多近」：1198 寬＝0px、1500 寬＝1px，中間連續變化；尺寸寫成 小的 + 差多少*var(--d)。
    主螢幕（1500 以上）、1100 以下與手機都不吃這一段。 */
 @media(min-width:1101px) and (max-width:1499.98px){
+  /* 趨勢圖提示框：這個寬度左右兩邊都放不下原本的寬，中間的柱子會被壓到 */
+  .tt-box{padding:10px!important;}
+  .tt-row{gap:6px!important;}
+  .tt-pct{width:44px!important;padding:1px 0!important;}
   [data-theme]{--d:calc((100vw - 1198px) / 302);}
   /* 字 */
   [data-theme] [style*="font-size: 10px"]{font-size:calc(13px + 1*var(--d))!important;}
@@ -1021,6 +1084,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   [data-theme] [style*="font-size: 15px"],[data-theme] [style*="font-size: 16px"]{font-size:calc(16px + 2*var(--d))!important;}
   [data-theme] input[style],[data-theme] select[style]{font-size:calc(15px + 1*var(--d))!important;}
   [data-theme] .hx-k{font-size:calc(15px + 1*var(--d))!important;}
+  [data-theme] b.ov-rev{font-size:calc(20px + 2*var(--d))!important;}
   [data-theme] .wf-cell>div:first-child,[data-theme] .go-btn{font-size:calc(14px + 1*var(--d))!important;}
   [data-theme] .hero-num{font-size:calc(54px + 18*var(--d))!important;}
   [data-theme] .hero-num-md{font-size:calc(50px + 14*var(--d))!important;}
@@ -1080,8 +1144,9 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .tb-ord th,.tb-ord td{padding:calc(7px + 3*var(--d)) calc(5px + 3*var(--d))!important;}
   .tb-ord td[colspan],.tb-ord-sl td[colspan],.tb-ord-sp td[colspan],.tb-cost td[colspan]{padding:12px 16px!important;}
   [data-theme] table.tb-ord td[style*="font-size: 13px"]{font-size:calc(14px + 2*var(--d))!important;}
-  .tb-ord td:nth-child(3)>div,.tb-ord-sp td:nth-child(2)>div{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.35;}
-  .tb-ord td:nth-child(3)>div{max-width:calc(120px + 60*var(--d))!important;}
+  .tb-ord td:nth-child(3)>div:first-child,.tb-ord-sl td:nth-child(2)>div:first-child,.tb-ord-sp td:nth-child(2)>div:first-child{white-space:normal!important;display:-webkit-box!important;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.35;}
+  .tb-ord td:nth-child(3){max-width:none!important;}
+  .tb-ord td:nth-child(3)>div{max-width:calc(168px + 40*var(--d))!important;}
   .tb-cost th,.tb-cost td{padding:4px calc(7px + 3*var(--d))!important;}
   .tb-cost td:nth-child(1){max-width:calc(320px + 60*var(--d))!important;}
   .tb-cost th{padding-top:8px!important;padding-bottom:8px!important;}
@@ -1159,7 +1224,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .hero-pct,.hero-pct-md{font-size:26px;letter-spacing:-0.04em;white-space:nowrap;}
   .hx-t{order:6;margin-top:4px!important;line-height:1.6;}
   .hx-cmp{order:7;margin-top:10px!important;}
-  .hx-cmp>div{flex:1 1 100%;}
+  .hx-cmp>div,.hx-cmp>button{flex:1 1 100%;}
   .ov-cmpn{order:8;}
   .hx-l>.mf{order:9;margin-top:10px;border-top:1px solid var(--s3);}
   .ov-inv{line-height:1.7;margin:0 0 10px!important;}
@@ -1193,7 +1258,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .hx-l>.mf .mf-s{font-family:'JetBrains Mono',monospace;font-size:18px;color:var(--t1);}
   .hx-l>.mf[data-open="1"]>.mf-body{padding-top:0;}
   /* 匯入報表、重置本期＝手機不做的事 */
-  .imp-zone,.reset-row{display:none!important;}
+  .imp-zone,.imp-res,.reset-row{display:none!important;}
   /* 參數側欄移到資料下面（手機一進來先看到數字，不是設定） */
   .side-col{order:2;}
   /* ── 總覽 ── */
@@ -1227,11 +1292,11 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .page-wrap th{font-size:15px!important;}
   .tb-ov th,.tb-ov td,.tb-ch th,.tb-ch td,.tb-ord th,.tb-ord td,.tb-ord-sl th,.tb-ord-sl td,.tb-ord-sp th,.tb-ord-sp td{padding-left:6px!important;padding-right:6px!important;}
   .tb-ov td,.tb-ch td{padding-top:12px!important;padding-bottom:12px!important;}
-  /* 六通路表只留 通路／營收／淨利率，點那一列看淨利、毛利率、筆數、客單、佔全公司、開票。
+  /* 六通路表只留 通路／營收／淨利率，點那一列看淨利、毛利率、訂單數、客單價、佔全公司、開票。
      通路欄桌機有 min-width:150（給長條圖），手機解掉並允許換行，否則淨利率會被卡片邊緣切掉
      （表格能用的寬是卡片內容寬，不是視窗寬） */
   .tb-ov{min-width:0!important;}
-  .tb-ov th:nth-child(3),.tb-ov td:nth-child(3),.tb-ov th:nth-child(4),.tb-ov td:nth-child(4),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(6),.tb-ov td:nth-child(6),.tb-ov th:nth-child(8),.tb-ov td:nth-child(8){display:none;}
+  .tb-ov th:nth-child(3),.tb-ov td:nth-child(3),.tb-ov th:nth-child(4),.tb-ov td:nth-child(4),.tb-ov th:nth-child(5),.tb-ov td:nth-child(5),.tb-ov th:nth-child(6),.tb-ov td:nth-child(6),.tb-ov th:nth-child(7),.tb-ov td:nth-child(7),.tb-ov th:nth-child(9),.tb-ov td:nth-child(9){display:none;}
   .tb-ov td:first-child{min-width:0!important;white-space:normal!important;}
   .tb-ov td:first-child>div:first-child{flex-wrap:wrap;gap:2px 6px!important;}
   /* 通路拆解只留 勾選／通路／營收／淨利率，其餘點那一列看 */
@@ -1268,7 +1333,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .ord-ch{margin-top:2px;font-size:15px;}
   .od-id{margin-bottom:8px;font-size:15px;color:var(--t3);word-break:break-all;}
   .tb-ord-sl{min-width:0!important;}
-  .tb-ord-sl th:nth-child(3),.tb-ord-sl td:nth-child(3),.tb-ord-sl th:nth-child(4),.tb-ord-sl td:nth-child(4),.tb-ord-sl th:nth-child(5),.tb-ord-sl td:nth-child(5){display:none;}
+  .tb-ord-sl th:nth-child(2),.tb-ord-sl td:nth-child(2),.tb-ord-sl th:nth-child(4),.tb-ord-sl td:nth-child(4),.tb-ord-sl th:nth-child(5),.tb-ord-sl td:nth-child(5),.tb-ord-sl th:nth-child(6),.tb-ord-sl td:nth-child(6){display:none;}
   .tb-ord-sp{min-width:0!important;}
   .tb-ord-sp th:nth-child(2),.tb-ord-sp td:nth-child(2),.tb-ord-sp th:nth-child(4),.tb-ord-sp td:nth-child(4),.tb-ord-sp th:nth-child(5),.tb-ord-sp td:nth-child(5),.tb-ord-sp th:nth-child(6),.tb-ord-sp td:nth-child(6){display:none;}
   /* 訂單點開的明細：品名一行、金額一行，金額不折行 */
@@ -1317,7 +1382,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   /* 標籤整顆換到下一行，不從中間斷開 */
   .tb-ch td:nth-child(2)>span{display:inline-block;max-width:100%;}
   /* 訂單表的金額與日期：字距收一點，單筆百萬、大虧損也放得下 */
-  .tb-ord td:nth-child(5),.tb-ord td:nth-child(8),.tb-ord-sl td:nth-child(2),.tb-ord-sl td:nth-child(6),.tb-ord-sp td:nth-child(3),.tb-ord-sp td:nth-child(7),.ord-d{letter-spacing:-0.05em;}
+  .tb-ord td:nth-child(5),.tb-ord td:nth-child(8),.tb-ord-sl td:nth-child(3),.tb-ord-sl td:nth-child(7),.tb-ord-sp td:nth-child(3),.tb-ord-sp td:nth-child(7),.ord-d{letter-spacing:-0.05em;}
 }
 /* 359 以下（舊款手機、或開了「放大顯示」的手機，最窄 320）：表格內距再收，字級不縮 */
 @media(max-width:359.98px){
@@ -1372,6 +1437,80 @@ const Fold = ({ id, title, sub, children }) => {
     </div>
   );
 };
+/* ─── 各頁共用（2026-12-23 全掃）────────────────────────────── */
+/* 搜尋比對：用空白切成幾個詞，每個詞都要出現才算；前後多的空白不影響（從後台複製單號常帶空白） */
+const matchWords = (query, ...texts) => {
+  const ws = safeText(query).toLowerCase().split(/\s+/).filter(Boolean);
+  if (!ws.length) return true;
+  const t = texts.map((x) => String(x ?? "")).join(" ").toLowerCase();
+  return ws.every((w) => t.includes(w));
+};
+/* 蝦皮品名開頭都是【天下第一好茶】，畫面上拿掉才看得到是哪一款；只管顯示，鍵、搜尋、匯出用原值 */
+const stripShop = (name) => String(name || "").replace(/^【天下第一好茶】\s*/, "");
+/* 搜尋框：有字時右邊出現清除鈕。width 給電腦版寬度，其餘樣式三頁同一套 */
+const SearchBox = ({ value, onChange, placeholder, label, wrapStyle, inputStyle }) => (
+  <div style={{ position: "relative", ...wrapStyle }}>
+    <Search
+      size={14}
+      color="var(--t4)"
+      style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }}
+    />
+    <input
+      type="text"
+      placeholder={placeholder}
+      aria-label={label || placeholder}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && value) onChange("");
+      }}
+      style={{
+        ...inp,
+        width: "100%",
+        textAlign: "left",
+        borderRadius: 10,
+        padding: "8px 36px 8px 32px",
+        fontSize: 13,
+        ...inputStyle,
+      }}
+    />
+    {value ? (
+      <button
+        type="button"
+        className="sb-x"
+        aria-label="清除搜尋"
+        title="清除搜尋"
+        onClick={() => onChange("")}
+        style={{
+          position: "absolute",
+          right: 2,
+          top: "50%",
+          transform: "translateY(-50%)",
+          width: 32,
+          height: 32,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "transparent",
+          border: "none",
+          color: "var(--t3)",
+          cursor: "pointer",
+        }}
+      >
+        <X size={14} />
+      </button>
+    ) : null}
+  </div>
+);
+/* 捲到頁面上的某一塊（扣掉黏在上面的頁首）；等篩選與搜尋的延遲跑完再捲 */
+const scrollToSec = (id, delay = 320) =>
+  setTimeout(() => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const top = el.getBoundingClientRect().top + window.scrollY - 76;
+    window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  }, delay);
+
 /* 手機版表格：放不下的欄位收起來，點那一列看。on＝窄螢幕才生效，電腦與平板回傳空物件 */
 const tapRow = (on, open, toggle) =>
   on
@@ -1645,7 +1784,8 @@ const SortTh = ({ children, sortKey, currentSort, onSort, align = "left" }) => {
             <ChevronDown size={10} />
           )
         ) : (
-          <ChevronDown size={9} style={{ opacity: 0.3 }} />
+          /* 看得出來可以按；跟作用中的箭頭同大小，按下去欄名不會跳（D-20） */
+          <ChevronDown size={10} style={{ opacity: 0.55 }} />
         )}
       </div>
     </th>
@@ -1666,6 +1806,8 @@ const CostInput = React.memo(function CostInput({
       : String(v);
   const [draft, setDraft] = useState(() => norm(value));
   const focused = useRef(false);
+  /* 點進來那一刻框裡的字：離開時還是同一串＝沒動過，不送。別台這時剛改了同一格，才不會被舊值蓋回去 */
+  const start = useRef("");
   useEffect(() => {
     if (!focused.current) setDraft(norm(value));
     // eslint-disable-next-line
@@ -1678,6 +1820,7 @@ const CostInput = React.memo(function CostInput({
       aria-label={label}
       onFocus={() => {
         focused.current = true;
+        start.current = draft;
       }}
       onChange={(e) => setDraft(e.target.value)}
       /* 游標停在已聚焦的數字框上滾滑鼠滾輪，瀏覽器會直接加減數字；捲頁面時不小心就改到成本。
@@ -1685,6 +1828,10 @@ const CostInput = React.memo(function CostInput({
       onWheel={(e) => e.currentTarget.blur()}
       onBlur={() => {
         focused.current = false;
+        if (draft === start.current) {
+          setDraft(norm(value));
+          return;
+        }
         const n = parseFloat(draft);
         /* 負數＝誤按，退回原值；呼叫端回 false＝被拒（雲端未就緒等），也退回——
            以前框裡留著沒存進去的數字，看起來像已存檔（2026-11-03 稽核，比照 FpInput） */
@@ -1701,7 +1848,9 @@ const CostInput = React.memo(function CostInput({
           setDraft(norm(value));
       }}
       onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        e.currentTarget.blur();
       }}
       className={miss ? "iw" : Number(value) > 0 ? "iok" : ""}
       style={{ ...inp, width: 80 }}
@@ -1713,6 +1862,8 @@ const CostInput = React.memo(function CostInput({
 const FpInput = React.memo(function FpInput({ field, label, value, onCommit }) {
   const [draft, setDraft] = useState(() => String(value ?? ""));
   const focused = useRef(false);
+  /* 同 CostInput：沒動過就不送 */
+  const start = useRef("");
   useEffect(() => {
     if (!focused.current) setDraft(String(value ?? ""));
     // eslint-disable-next-line
@@ -1725,12 +1876,17 @@ const FpInput = React.memo(function FpInput({ field, label, value, onCommit }) {
       value={draft}
       onFocus={() => {
         focused.current = true;
+        start.current = draft;
       }}
       onChange={(e) => setDraft(e.target.value)}
       /* 滾輪不改數字（同 CostInput） */
       onWheel={(e) => e.currentTarget.blur()}
       onBlur={() => {
         focused.current = false;
+        if (draft === start.current) {
+          setDraft(String(value ?? ""));
+          return;
+        }
         /* 清空或打了非數字就失焦＝取消，退回原值：以前會把空字串寫進去，
            營業費／稅率變 0%、組件單價歸零，當下按鎖定還會把 0 凍進快照（2026-09-23 盤查 F07） */
         const t = String(draft ?? "").trim();
@@ -1743,8 +1899,11 @@ const FpInput = React.memo(function FpInput({ field, label, value, onCommit }) {
         /* 呼叫端回 false＝被拒（雲端未就緒等），框內退回原值，不要留著沒生效的數字 */
         if (onCommit(field, t) === false) setDraft(String(value ?? ""));
       }}
+      /* 擋掉 Enter 的預設動作：離開時若跳出確認框，同一下 Enter 會直接按到「確定」 */
       onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        e.currentTarget.blur();
       }}
       style={{ ...inp, width: 60, fontSize: 12 }}
     />
@@ -1762,18 +1921,8 @@ const CompPicker = React.memo(function CompPicker({ compGroups, onPick }) {
     if (open && listRef.current && listRef.current.scrollIntoView)
       listRef.current.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [open]);
-  const ql = q.trim().toLowerCase();
   const groups = compGroups
-    .map(([cat, list]) => [
-      cat,
-      ql
-        ? list.filter(
-            ([, c]) =>
-              c.name.toLowerCase().includes(ql) ||
-              (c.cat || "").toLowerCase().includes(ql)
-          )
-        : list,
-    ])
+    .map(([cat, list]) => [cat, list.filter(([, c]) => matchWords(q, c.name, c.cat))])
     .filter(([, l]) => l.length);
   const flat = groups.flatMap(([, l]) => l);
   const pick = (id) => {
@@ -1916,6 +2065,593 @@ const CompPicker = React.memo(function CompPicker({ compGroups, onPick }) {
   );
 });
 
+/* ─── 成本資料庫的表格（官網／蝦皮／門市共用）─────────────────
+   獨立出來並記住結果：訂單搜尋打字、同步燈換燈號時整張表不用重畫。
+   官網有一千三百多列，先畫 60 列，捲到接近底部再補（2026-12-23 全掃 C-5） */
+const COST_ROWS = 60;
+/* 配方寫成一行字：「茶皇75g×4、茶罐(單罐)×2」 */
+const recipeText = (lines, components) =>
+  (lines || [])
+    .map((l) => `${components?.[l.compId]?.name || "（組件已刪除）"}×${l.qty}`)
+    .join("、");
+const CostRow = React.memo(function CostRow({
+  p,
+  miss,
+  cost,
+  eff,
+  ratio,
+  hasRecipe,
+  suggest,
+  onEdit,
+  onCost,
+  onDelete,
+}) {
+  const profitVal = p.profitContribution ?? p.estProfit ?? 0;
+  /* 還沒填成本：毛利寫「—」，不印整筆營收和 100%（跟訂單表同一套） */
+  const noCost = miss && p.soldQty > 0;
+  const gmVal =
+    !noCost && p.totalRevenue > 0
+      ? (p.totalRevenue - p.totalCost) / p.totalRevenue
+      : null;
+  const canDelete = hasRecipe || cost !== undefined;
+  return (
+    <tr className={miss && p.soldQty > 0 ? "rw" : ""}>
+      <td
+        style={{ ...td2, fontWeight: 600, maxWidth: 260, overflow: "hidden" }}
+        title={p.name}
+      >
+        <div
+          style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+        >
+          {/* 全部都是滿額贈送出去的（0 元）：毛利貢獻是負的成本，標出來免得看成賠錢商品（2026-11-03 稽核） */}
+          {p.soldQty > 0 && p.paidQty === 0 && (
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 700,
+                color: "var(--t3)",
+                border: "1px solid var(--s3)",
+                borderRadius: 4,
+                padding: "0 4px",
+                marginRight: 6,
+              }}
+            >
+              贈品
+            </span>
+          )}
+          {stripShop(p.name)}
+        </div>
+        {/* 手機：規格寫在品名下面（規格欄收起來） */}
+        {p.option && p.option !== "標準規格" ? (
+          <div className="m-only cost-opt">{p.option}</div>
+        ) : null}
+        {p.stale && (
+          <div
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              marginTop: 2,
+              whiteSpace: "nowrap",
+              color: p.neverSold ? "var(--t3)" : "var(--wn)",
+            }}
+          >
+            {p.neverSold
+              ? "無銷售紀錄"
+              : `久未售出・最後 ${p.lastSold}（${p.staleDays} 天前）`}
+          </div>
+        )}
+        {p.excludedOnly && (
+          <div
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              marginTop: 2,
+              whiteSpace: "nowrap",
+              color: "var(--t3)",
+            }}
+            title="這支只在「未計入 KPI」的通路賣出：不算進本期毛利，但鎖定時會一起凍結，成本照樣要填"
+          >
+            只在未計入通路賣出
+          </div>
+        )}
+      </td>
+      <td style={{ ...td2, color: "var(--t3)", fontSize: 12 }}>{p.option}</td>
+      <td style={{ ...td2, textAlign: "right", fontWeight: 700, fontFamily: mono }}>
+        {p.soldQty}
+      </td>
+      <td
+        style={{
+          ...td2,
+          textAlign: "right",
+          fontWeight: 700,
+          fontFamily: mono,
+          color: noCost ? "var(--t4)" : profitVal >= 0 ? "var(--up)" : "var(--dn)",
+        }}
+      >
+        {noCost ? "—" : fmt$(profitVal)}
+      </td>
+      <td
+        style={{
+          ...td2,
+          textAlign: "right",
+          fontWeight: 600,
+          fontFamily: mono,
+          color:
+            gmVal === null
+              ? "var(--t4)"
+              : gmVal < 0
+              ? "var(--dn)"
+              : gmVal < 0.35
+              ? "var(--wn)"
+              : "var(--t1)",
+        }}
+      >
+        {gmVal === null ? "—" : fmtP(gmVal)}
+      </td>
+      <td style={{ ...td2, textAlign: "right" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: 4,
+          }}
+        >
+          {/* 未填成本的列：輸入框本身已經是橘框＋「—」佔位，前面不再多放一個橘色「—」
+              （兩個破折號並排）（2026-11-12 掃描） */}
+          {/* 掛了率的門市鍵：標「估 X%」但輸入框保留——填了手填成本，
+              率自動失效（優先序：配方 > 手填 > 率） */}
+          {ratio > 0 && !hasRecipe && !(Number(cost) > 0) && (
+            <span
+              title="目前用成本率估算（上方「泛稱品項成本率」卡調整）。在右邊填入單位成本即可改用真成本，率自動失效"
+              style={{
+                fontFamily: mono,
+                fontWeight: 700,
+                fontSize: 11,
+                color: "var(--wn)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              估 {ratio}%
+            </span>
+          )}
+          {hasRecipe ? (
+            <span
+              role="button"
+              tabIndex={0}
+              title="配方計算值——點擊編輯配方"
+              onClick={() => onEdit(p.key)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onEdit(p.key);
+                }
+              }}
+              style={{
+                fontFamily: mono,
+                fontWeight: 700,
+                fontSize: 13,
+                color: "var(--accent-text)",
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+                display: "inline-flex",
+                alignItems: "center",
+                minHeight: 24,
+              }}
+            >
+              {fmt$d(eff)}
+              <span
+                className="m-hide"
+                style={{
+                  fontSize: 10,
+                  marginLeft: 4,
+                  color: "var(--t3)",
+                  fontWeight: 600,
+                }}
+              >
+                配方
+              </span>
+            </span>
+          ) : (
+            <CostInput
+              costKey={p.key}
+              label={`${p.name} ${p.option || ""} 單位成本`}
+              value={cost}
+              miss={miss}
+              onCommit={onCost}
+            />
+          )}
+        </div>
+        {/* 有配方可以照抄的：先看得到金額，點了打開配方再決定要不要套用 */}
+        {miss && suggest ? (
+          <Btn
+            onClick={() => onEdit(p.key)}
+            title={suggest.why}
+            style={{
+              marginTop: 4,
+              padding: "4px 8px",
+              fontSize: 10,
+              color: suggest.sure ? "var(--accent-text)" : "var(--wn)",
+            }}
+          >
+            {suggest.sure ? "建議" : "請確認"} {fmt$d(suggest.cost)}
+          </Btn>
+        ) : null}
+      </td>
+      <td style={{ ...td2, textAlign: "center" }}>
+        <div style={{ display: "flex", gap: 2, justifyContent: "center" }}>
+          <Btn
+            v="ghost"
+            aria-label={`編輯 ${p.name} 的配方`}
+            title="配方（組件×用量）"
+            onClick={() => onEdit(p.key)}
+            style={iconBtn}
+          >
+            <Layers size={12} color={hasRecipe ? "var(--accent-text)" : "var(--t3)"} />
+          </Btn>
+          <Btn
+            v="ghost"
+            /* 刪除在手機收起來（同「重置本期」：破壞性操作用電腦做） */
+            className="m-hide"
+            aria-label={`刪除 ${p.name} 的成本設定`}
+            title={canDelete ? "刪除手填成本與配方" : "這一項還沒有成本設定，沒有東西可刪"}
+            disabled={!canDelete}
+            onClick={() => onDelete(p)}
+            style={canDelete ? iconBtn : { ...iconBtn, opacity: 0.35, cursor: "default" }}
+          >
+            <Trash2 size={12} color="var(--t3)" />
+          </Btn>
+        </div>
+      </td>
+    </tr>
+  );
+});
+/* 編輯器最上面那塊建議：寫明照抄哪一條、用了什麼、成本與套用後的毛利率 */
+const SuggestBox = ({ suggest, components, onApply }) => (
+  <div
+    style={{
+      border: "1px solid var(--s3)",
+      borderRadius: 10,
+      background: "var(--s1)",
+      padding: "8px 12px",
+      marginBottom: 8,
+      fontSize: 12,
+      lineHeight: 1.6,
+      color: "var(--t2)",
+      whiteSpace: "normal",
+    }}
+  >
+    {suggest ? (
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+        <div style={{ flex: "1 1 260px", minWidth: 0 }}>
+          <div style={{ color: "var(--t1)", fontWeight: 700 }}>
+            <span style={{ color: suggest.sure ? "var(--accent-text)" : "var(--wn)" }}>
+              {suggest.sure ? "建議" : "請確認"}：
+            </span>
+            {suggest.why}
+          </div>
+          <div>{recipeText(suggest.lines, components)}</div>
+          <div>
+            單位成本{" "}
+            <b style={{ fontFamily: mono, color: "var(--t1)" }}>{fmt$d(suggest.cost)}</b>
+            {suggest.gm !== null && (
+              <span style={{ color: suggest.odd ? "var(--wn)" : undefined }}>
+                {`，套用後毛利率 ${fmtP(suggest.gm)}`}
+                {suggest.odd ? "，跟平常差很多，先核對份量" : ""}
+              </span>
+            )}
+          </div>
+        </div>
+        <Btn v="primary" onClick={onApply}>
+          套用
+        </Btn>
+      </div>
+    ) : (
+      "找不到可以照抄的配方，請從下面選組件。"
+    )}
+  </div>
+);
+const CostTable = React.memo(function CostTable({
+  rows,
+  viewKey,
+  noData,
+  query,
+  onClear,
+  sort,
+  onSort,
+  missSet,
+  locked,
+  costs,
+  costsEff,
+  recipes,
+  components,
+  compGroups,
+  ratios,
+  suggest,
+  editKey,
+  onEdit,
+  onCost,
+  onLine,
+  onAddLine,
+  onRemoveRecipe,
+  onDelete,
+  onApply,
+}) {
+  const box = useRef(null);
+  const [limit, setLimit] = useState(COST_ROWS);
+  /* 換期間、搜尋、篩選、排序＝重新從第一列看起；改成本、改配方不算，位置不能跳掉 */
+  const [shownView, setShownView] = useState(viewKey);
+  if (shownView !== viewKey) {
+    setShownView(viewKey);
+    setLimit(COST_ROWS);
+  }
+  useEffect(() => {
+    if (box.current) box.current.scrollTop = 0;
+  }, [viewKey]);
+  /* 正在編輯配方的那一列一定要畫出來（「下一個未填」可能在很下面） */
+  const editIdx = editKey ? rows.findIndex((p) => p.key === editKey) : -1;
+  if (editIdx >= limit) setLimit(editIdx + 20);
+  const nextMiss =
+    editIdx < 0 || locked
+      ? null
+      : [...rows.slice(editIdx + 1), ...rows.slice(0, editIdx)].find((p) =>
+          missSet.has(p.key)
+        );
+  return (
+    <div
+      ref={box}
+      onScroll={(e) => {
+        const b = e.currentTarget;
+        if (limit < rows.length && b.scrollHeight - b.scrollTop - b.clientHeight < 900)
+          setLimit((n) => n + COST_ROWS * 2);
+      }}
+      style={{
+        overflowX: "auto",
+        overflowY: "auto",
+        maxHeight: 480,
+        border: "1px solid var(--s3)",
+        borderRadius: 12,
+      }}
+    >
+      {/* 手機隱藏銷量／毛利貢獻／毛利率，留商品名稱·規格·單位成本（補成本才是手機會做的事） */}
+      <table
+        className="tb-cost"
+        style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}
+      >
+        <thead>
+          <tr>
+            <SortTh sortKey="name" currentSort={sort} onSort={onSort}>
+              商品名稱
+            </SortTh>
+            <th scope="col" style={{ ...th, textAlign: "left" }}>
+              規格
+            </th>
+            <SortTh sortKey="soldQty" currentSort={sort} onSort={onSort} align="right">
+              銷量
+            </SortTh>
+            <SortTh sortKey="profit" currentSort={sort} onSort={onSort} align="right">
+              {/* 三平台一律＝營收−商品成本（未扣通路費／營業費／稅）；以前叫「淨利貢獻」
+                  但官網門市其實是毛利、蝦皮又多扣了營業費與稅（F26） */}
+              <span title="營收−商品成本（未扣通路費、營業費、稅）">毛利貢獻</span>
+            </SortTh>
+            <SortTh sortKey="margin" currentSort={sort} onSort={onSort} align="right">
+              毛利率
+            </SortTh>
+            <SortTh sortKey="cost" currentSort={sort} onSort={onSort} align="right">
+              單位成本
+            </SortTh>
+            <th
+              scope="col"
+              aria-label="配方與刪除"
+              style={{ ...th, textAlign: "center", width: 52 }}
+            ></th>
+          </tr>
+        </thead>
+        <tbody>
+          {!rows.length && (
+            <tr>
+              <td
+                colSpan={7}
+                style={{ ...td2, textAlign: "center", color: "var(--t3)", padding: 40 }}
+              >
+                {/* 被搜尋／篩選濾光，跟真的沒資料分開講 */}
+                {noData ? (
+                  "還沒有商品，匯入報表後會出現在這裡"
+                ) : (
+                  <>
+                    <div style={{ marginBottom: 10 }}>
+                      {query ? `沒有符合「${query}」的商品` : "目前的篩選沒有商品"}
+                    </div>
+                    <Btn onClick={onClear}>清除搜尋與篩選</Btn>
+                  </>
+                )}
+              </td>
+            </tr>
+          )}
+          {rows.slice(0, limit).map((p) => {
+            const lines = recipes[p.key];
+            const hasRecipe = Array.isArray(lines) && lines.length > 0;
+            const sug = suggest?.get(p.key);
+            return (
+              <React.Fragment key={p.key}>
+                <CostRow
+                  p={p}
+                  miss={missSet.has(p.key)}
+                  cost={costs[p.key]}
+                  eff={costsEff[p.key]}
+                  ratio={Number(ratios?.[p.key]) || 0}
+                  hasRecipe={hasRecipe}
+                  suggest={sug}
+                  onEdit={onEdit}
+                  onCost={onCost}
+                  onDelete={onDelete}
+                />
+                {editKey === p.key && (
+                  <tr id="recipe-editor-row">
+                    <td
+                      colSpan={7}
+                      style={{ ...td2, background: "var(--s2)", padding: "14px 18px" }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 700,
+                          color: "var(--t1)",
+                          marginBottom: 8,
+                        }}
+                      >
+                        配方：{stripShop(p.name)}
+                        {p.option && p.option !== "標準規格" ? `（${p.option}）` : ""}
+                        <span
+                          style={{
+                            color: "var(--t3)",
+                            fontWeight: 500,
+                            marginLeft: 8,
+                            fontSize: 11,
+                          }}
+                        >
+                          單位成本＝各組件單價×用量加總
+                        </span>
+                      </div>
+                      {!hasRecipe && sug !== undefined && (
+                        <SuggestBox
+                          suggest={sug}
+                          components={components}
+                          onApply={() => onApply([p])}
+                        />
+                      )}
+                      {(lines || []).map((l, li) => {
+                        const comp = components[l.compId];
+                        return (
+                          <div
+                            key={li}
+                            /* rcp-line／rcp-name：手機上一條組件拆兩行（名稱一行、用量與小計一行）。
+                               不換行的話這一行最少要 364px，會把整張成本表撐寬、要左右滑 */
+                            className="rcp-line"
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 8,
+                              padding: "3px 0",
+                              fontSize: 12,
+                            }}
+                          >
+                            <span
+                              className="rcp-name"
+                              style={{
+                                minWidth: 150,
+                                color: comp ? "var(--t1)" : "var(--dn)",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {comp ? comp.name : "（組件已刪除，成本以 0 計）"}
+                            </span>
+                            <span style={{ color: "var(--t4)", fontSize: 11 }}>×</span>
+                            <FpInput
+                              field={li}
+                              label="用量"
+                              value={l.qty}
+                              onCommit={(idx, v) =>
+                                onLine(p.key, idx, { qty: Number(v) || 0 })
+                              }
+                            />
+                            <span
+                              style={{
+                                fontFamily: mono,
+                                color: "var(--t2)",
+                                fontSize: 11,
+                                minWidth: 88,
+                                textAlign: "right",
+                              }}
+                            >
+                              ={" "}
+                              {fmt$d((Number(comp?.price) || 0) * (Number(l.qty) || 0))}
+                            </span>
+                            <Btn
+                              v="ghost"
+                              aria-label="移除此組件"
+                              onClick={() => onLine(p.key, li, null)}
+                              style={iconBtn}
+                            >
+                              <X size={12} color="var(--t3)" />
+                            </Btn>
+                          </div>
+                        );
+                      })}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          marginTop: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <CompPicker
+                          compGroups={compGroups}
+                          onPick={(id) => onAddLine(p.key, id)}
+                        />
+                        <span
+                          style={{
+                            fontFamily: mono,
+                            fontWeight: 800,
+                            fontSize: 13,
+                            color: "var(--accent-text)",
+                            marginLeft: "auto",
+                          }}
+                        >
+                          合計 {fmt$d(recipeCost(lines, components))}
+                        </span>
+                        {hasRecipe && (
+                          <Btn
+                            v="danger"
+                            onClick={() => onRemoveRecipe(p)}
+                            style={{ fontSize: 10 }}
+                          >
+                            移除配方
+                          </Btn>
+                        )}
+                        {nextMiss && (
+                          <Btn
+                            v="primary"
+                            onClick={() => onEdit(nextMiss.key)}
+                            style={{ fontSize: 10 }}
+                          >
+                            下一個未填
+                          </Btn>
+                        )}
+                        <Btn onClick={() => onEdit(p.key)} style={{ fontSize: 10 }}>
+                          完成
+                        </Btn>
+                      </div>
+                      {Object.keys(components).length === 0 && (
+                        <div style={{ fontSize: 11, color: "var(--wn)", marginTop: 6 }}>
+                          原料庫還沒有組件——先在上方「原料庫」新增（例：高山茶
+                          150g、茶包袋、禮盒A、提袋）
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
+            );
+          })}
+          {limit < rows.length && (
+            <tr>
+              <td
+                colSpan={7}
+                style={{ ...td2, textAlign: "center", color: "var(--t3)", fontSize: 11 }}
+              >
+                先列出前 {limit} 項，往下捲會接著出現
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
 /* ─── 門市 POS Dashboard ────────────────────────────────────── */
 /* 視覺語彙與官網／蝦皮同一套：Hero（狀態列＋大字淨利＋淨利率＋Waterfall）→ KPI 卡 → 表格 */
 const posCard = {
@@ -1924,6 +2660,16 @@ const posCard = {
   borderRadius: 16,
   padding: 24,
 };
+/* 小字說明用「｜」分段：放不下時整段換行，不把「取消」和金額拆成兩行 */
+const segs = (...list) =>
+  list.filter(Boolean).map((x, i, l) => (
+    <React.Fragment key={i}>
+      <span style={{ whiteSpace: "nowrap" }}>
+        {x}
+        {i < l.length - 1 ? " ｜" : ""}
+      </span>{" "}
+    </React.Fragment>
+  ));
 /* 與官網 KPI 卡同規格：Lbl ＋ 30px mono 數字 ＋ 11px 說明 */
 const PosKpi = ({ label, value, sub, color, className }) => (
   <div
@@ -1998,15 +2744,16 @@ const csvEscape = (v0) => {
   const body = !safe && /^[=@+\-\t\r]/.test(v) ? "'" + v : v;
   return /[",\r\n]/.test(body) ? `"${body.replace(/"/g, '""')}"` : body;
 };
-const downloadCsv = (rows, filename) => {
-  const csv = "﻿" + rows.map((r) => r.map(csvEscape).join(",")).join("\r\n");
+const downloadBlob = (blob, filename) => {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(
-    new Blob([csv], { type: "text/csv;charset=utf-8" })
-  );
+  a.href = URL.createObjectURL(blob);
   a.download = filename;
   a.click();
   URL.revokeObjectURL(a.href);
+};
+const downloadCsv = (rows, filename) => {
+  const csv = "﻿" + rows.map((r) => r.map(csvEscape).join(",")).join("\r\n");
+  downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
 };
 /* 門市通路彙總：門市頁與總覽各自 reduce 一份會分岔（要加欄位容易只加一邊），
    統一走這支；呼叫端自己挑要用的欄位 */
@@ -2043,6 +2790,172 @@ const sumPosChannels = (list) =>
 /* 交接檔陷阱③：單價≤1 且數量>100 ＝ 疑似開單時單價／數量顛倒（總價打進數量欄） */
 const posSwapSuspect = (items) =>
   (items || []).some((it) => (Number(it.price) || 0) <= 1 && (Number(it.qty) || 0) > 100);
+
+/* ─── 三頁訂單表共用（2026-12-23 全掃）───────────────────────── */
+/* 一張單買了什麼的整串文字：滑鼠停著的提示與匯出 CSV 同一份，用原品名 */
+const orderItemsText = (items) =>
+  (items || [])
+    .map((i) => `${i.name}${i.option ? `（${i.option}）` : ""}×${i.qty}`)
+    .join("；");
+/* 「商品」欄：第一行品名、第二行規格與數量，三頁同一個寫法。
+   「等 N 項」的項是幾種：以前寫「等 4 件」，那張單其實是 999 件 */
+const OrderItemsCell = ({ items }) => {
+  const list = items || [];
+  const f = list[0];
+  if (!f)
+    return (
+      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--wn)" }}>（無明細）</div>
+    );
+  return (
+    <>
+      <div
+        style={{
+          fontSize: 11,
+          fontWeight: 600,
+          color: "var(--t2)",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          maxWidth: 190,
+        }}
+      >
+        {stripShop(f.name)}
+      </div>
+      {/* 規格可以折行，數量自己不拆開：品名被截短時，這行還是看得到買幾包 */}
+      <div style={{ fontSize: 10, color: "var(--t3)", marginTop: 2, maxWidth: 190 }}>
+        {f.option ? `${f.option} ` : ""}
+        <span style={{ whiteSpace: "nowrap" }}>
+          ×{f.qty}
+          {list.length > 1 ? ` 等 ${list.length} 項` : ""}
+        </span>
+      </div>
+    </>
+  );
+};
+/* 門市整單折扣：商品合計減實收，退掉的錢不算折扣（明細與匯出共用） */
+const posDiscountOf = (o) => {
+  const lineSum = (o.items || []).reduce(
+    (s, it) => s + (Number(it.price) || 0) * (it.qty || 1),
+    0
+  );
+  return lineSum > 0
+    ? Math.max(0, lineSum - o.revenue - (Number(o.refundAmt) || 0))
+    : 0;
+};
+/* 折扣額、贈品成本、運費淨額：匯出的三欄和「只看虧損」的小字共用。只整理已經算好的數字，不改算法 */
+const orderExtras = (kind, o, costsMap, ratios) => {
+  const items = o.items || [];
+  const priceOf = (i) => numOrZero(kind === "shopee" ? i.activityPrice : i.price);
+  const unitOf = (i) =>
+    Object.prototype.hasOwnProperty.call(i, "snapshotCost") && i.snapshotCost !== null
+      ? Number(i.snapshotCost) || 0
+      : kind === "pos"
+      ? posItemUnit(i, costsMap, ratios)
+      : Number(costsMap?.[i.key]) || 0;
+  const qtyOf = (i) => (o.soldQtyOf ? o.soldQtyOf(i) : i.qty || 1);
+  /* 整張都沒有單價的單（補寄、換貨）不算贈品，那是整單 0 元 */
+  const gift = items.some((i) => priceOf(i) > 0)
+    ? items.reduce(
+        (s, i) =>
+          i.isGift === true || !(priceOf(i) > 0) ? s + unitOf(i) * qtyOf(i) : s,
+        0
+      )
+    : 0;
+  const shipIn = kind === "shopline" ? numOrZero(o.shippingIncome) : 0;
+  return {
+    disc:
+      kind === "pos"
+        ? posDiscountOf(o)
+        : numOrZero(kind === "shopee" ? o.sellerVoucher : o.voucherAmount),
+    gift,
+    ship: kind === "shopline" ? numOrZero(o.sCost) - shipIn : 0,
+    shipIn,
+  };
+};
+/* 虧損單為什麼虧：把金額最大的兩項寫出來，不下「主因」的判斷——
+   11 月官網 32 張有 18 張是兩項以上各自都救得回，只標一個會查錯方向。
+   佔該單營收 3% 以上才列；手續費率平常約兩成，25% 以上才列（百元小單會到 75%）。
+   都不突出就寫毛利率和打平點，打平點＝手續費＋運費淨額＋營業費＋稅。
+   客人付的運費會進營收、但沒有商品成本，先拿掉再算毛利率，海外單才不會印出 91% */
+const lossFacts = ({ rev, cost, fee, opx, tax, disc, gift, ship, shipIn }) => {
+  const n = (v) => Math.round(v).toLocaleString("en-US");
+  if (!(rev > 0)) return cost > 0 ? ["整單 0 元", `・成本 ${n(cost)}`] : ["整單 0 元"];
+  const big = [
+    [disc, `折扣 ${n(disc)}`],
+    [gift, `贈品 ${n(gift)}`],
+    [ship, `運費 ${n(ship)}`],
+    [fee / rev >= 0.25 ? fee : 0, `手續費 ${Math.round((fee / rev) * 100)}%`],
+  ]
+    .filter(([v]) => v >= rev * 0.03)
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, 2)
+    .map(([, t], i) => (i ? `・${t}` : t));
+  if (big.length) return big;
+  const base = rev - shipIn;
+  const inc = shipIn >= 1 ? `含運費收入 ${n(shipIn)}` : "";
+  if (!(base > 0)) return [inc];
+  const gm = ((base - cost) / base) * 100;
+  const need = ((fee + ship + opx + tax) / base) * 100;
+  /* 差不到 1 個百分點時多寫一位小數，免得兩個數字看起來一樣 */
+  const d = Math.round(gm) === Math.round(need) ? 1 : 0;
+  if (gm.toFixed(d) === need.toFixed(d))
+    return [`毛利率 ${gm.toFixed(d)}%，`, "差一點就打平", ...(inc ? [`・${inc}`] : [])];
+  return [
+    `毛利率 ${gm.toFixed(d)}%，`,
+    `要 ${need.toFixed(d)}% 才打平`,
+    ...(inc ? [`・${inc}`] : []),
+  ];
+};
+/* 淨利下面那行小字；手機欄位窄，不放，點開看明細 */
+const LossFacts = ({ facts }) => (
+  <div
+    className="m-hide"
+    style={{
+      fontSize: 10,
+      fontWeight: 500,
+      fontFamily: "inherit",
+      color: "var(--t3)",
+      marginTop: 2,
+    }}
+  >
+    {facts.map((t) => (
+      <span key={t} style={{ display: "inline-block", whiteSpace: "nowrap" }}>
+        {t}
+      </span>
+    ))}
+  </div>
+);
+/* 訂單表是自己會捲的框：點最下面那一列，明細會開在框外、像沒反應。
+   展開後在框裡捲到看得見（扣掉黏住的表頭）；手機的框不會捲，不動 */
+const revealOpenRow = (box) => {
+  const row = box?.querySelector('tr[aria-expanded="true"]');
+  const detail = row?.nextElementSibling;
+  if (!detail || box.scrollHeight <= box.clientHeight + 1) return;
+  const boxTop = box.getBoundingClientRect().top;
+  const headH = box.querySelector("thead")?.offsetHeight || 0;
+  const above = row.getBoundingClientRect().top - boxTop - headH;
+  const below = detail.getBoundingClientRect().bottom - boxTop - box.clientHeight;
+  if (above < 0) box.scrollTop += above;
+  else if (below > 0) box.scrollTop += Math.min(below, above);
+};
+/* 訂單表沒有東西可列時：分清楚「還沒匯入」和「被搜尋或篩選擋住」，後者給一顆清除鈕 */
+const NoOrders = ({ hasOrders, single, query, lossOnly, onClear }) => {
+  if (!hasOrders)
+    return single
+      ? "這個月還沒有訂單，匯入報表後會出現在這裡"
+      : "這段期間沒有訂單，匯入報表後會出現在這裡";
+  const q = safeText(query);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+      <span>
+        {q
+          ? `沒有符合「${q}」的${lossOnly ? "虧損" : ""}訂單`
+          : "這段期間沒有虧損的訂單"}
+      </span>
+      <Btn onClick={onClear}>清除搜尋與篩選</Btn>
+    </div>
+  );
+};
 function POSDashboard({
   data,
   included,
@@ -2069,6 +2982,8 @@ function POSDashboard({
   periodLabel,
   onToggleInvoice,
   onExported,
+  focusReq,
+  onFocusDone,
 }) {
   const s = data.summary;
   /* 先四捨五入到畫面精度再比，免得 11.996% 寫成「12.00%、距目標差 0.00%」還亮紅（F44） */
@@ -2079,11 +2994,56 @@ function POSDashboard({
   const [lossOnly, setLossOnly] = useState(false);
   const [sort, setSort] = useState({ key: "date", dir: "desc" });
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(20);
+  /* 每頁 30 筆，跟官網、蝦皮一樣 */
+  const [pageSize, setPageSize] = useState(30);
   useEffect(() => {
     setPage(0);
     setOpenId(null);
   }, [dq, lossOnly, sort, sY, sM]);
+  /* 只看虧損：勾起來先看虧最多的，取消就回到日期新到舊 */
+  const setLoss = (on) => {
+    setLossOnly(on);
+    setSort(on ? { key: "net", dir: "asc" } : { key: "date", dir: "desc" });
+  };
+  /* 先換掉搜尋字，不然只會列出一部分（官網、蝦皮同一套） */
+  const showLossOrders = (q0 = "") => {
+    setQ(q0);
+    openFold("ord");
+    setLoss(true);
+    scrollToSec("sec-orders");
+  };
+  const clearOrdFilter = () => {
+    setQ("");
+    if (lossOnly) setLoss(false);
+  };
+  /* 從總覽跳過來：看虧損單，或看通路拆解（現場零售那列亮框 2 秒） */
+  useEffect(() => {
+    if (!focusReq) return;
+    if (focusReq.view === "loss") {
+      showLossOrders(focusReq.q || "");
+    } else {
+      scrollToSec("sec-channels");
+      setTimeout(() => {
+        const row = document.getElementById("pos-ch-retail");
+        if (!row) return;
+        row.style.outline = "2px solid var(--pos-accent)";
+        row.style.outlineOffset = "-2px";
+        setTimeout(() => {
+          row.style.outline = "";
+        }, 2000);
+      }, 700);
+    }
+    onFocusDone?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusReq]);
+  /* 訂單表的捲動框：換頁、換排序、搜尋後回到第一筆；點開的明細捲進看得到的地方 */
+  const ordBox = useRef(null);
+  useEffect(() => {
+    if (ordBox.current) ordBox.current.scrollTop = 0;
+  }, [page, pageSize, dq, lossOnly, sort, sY, sM]);
+  useEffect(() => {
+    if (openId) revealOpenRow(ordBox.current);
+  }, [openId]);
   const allKeys = data.channels.map((c) => c.key);
   const excludedKeys = allKeys.filter((k) => !included.includes(k));
   /* 「六通路」與「全部計入」要看全部六個通路，不是只看本期有單的通路：
@@ -2139,19 +3099,17 @@ function POSDashboard({
   /* 搜尋／只看虧損／排序／分頁（與官網蝦皮同一套操作） */
   const filtered = visibleOrders
     .filter((o) => !lossOnly || (!o.missCost && o.net < 0))
-    .filter((o) => {
-      if (!dq) return true;
-      const t = dq.toLowerCase();
-      return (
-        String(o.orderId).toLowerCase().includes(t) ||
-        String(o.remark || "").toLowerCase().includes(t) ||
-        String(o.channelLabel || "").toLowerCase().includes(t) ||
-        String(o.payMethod || "").toLowerCase().includes(t) ||
-        (o.items || []).some((i) =>
-          `${i.name} ${i.option || ""}`.toLowerCase().includes(t)
-        )
-      );
-    })
+    /* 三頁同一套比對：打幾個詞就每個詞都要有，單號前後帶空白也找得到 */
+    .filter((o) =>
+      matchWords(
+        dq,
+        o.orderId,
+        o.remark,
+        o.channelLabel,
+        o.payMethod,
+        ...(o.items || []).map((i) => `${i.name} ${i.option || ""}`)
+      )
+    )
     .sort((a, b) => {
       const m = sort.dir === "desc" ? -1 : 1;
       const k = sort.key;
@@ -2196,7 +3154,7 @@ function POSDashboard({
       ["平台", "門市"],
       ["期間", periodLabel],
       ["計入通路", scopeLabel || "未勾選通路"],
-      ["有效訂單", s.valid],
+      ["訂單數", s.valid],
       ["營收", r0(s.rev)],
       ["成本齊全訂單營收", r0(s.coveredRev)],
       ["商品成本（成本齊全單）", r0(s.coveredRev - s.coveredGp)],
@@ -2209,7 +3167,7 @@ function POSDashboard({
       ["淨利率", (s.netMargin * 100).toFixed(2) + "%"],
       ["成本覆蓋率", (s.costCoverage * 100).toFixed(2) + "%"],
       ["開票比例", (s.invoiceRate * 100).toFixed(2) + "%"],
-      ["平均客單價", r0(s.aov)],
+      ["客單價", r0(s.aov)],
       [],
     ];
     const bits = [];
@@ -2237,8 +3195,11 @@ function POSDashboard({
       "最終淨利",
       "發票",
       "商品",
+      "折扣額",
+      "贈品成本",
     ]);
-    filtered.forEach((o) =>
+    filtered.forEach((o) => {
+      const x = orderExtras("pos", o, costsEff, ratios);
       rows.push([
         o.date,
         o.orderId,
@@ -2254,11 +3215,11 @@ function POSDashboard({
         r0(o.taxAmt),
         o.missCost ? "" : r0(o.net),
         o.hasInvoice ? "已開" : "",
-        (o.items || [])
-          .map((i) => `${i.name}${i.option ? `（${i.option}）` : ""}×${i.qty}`)
-          .join("；"),
-      ])
-    );
+        orderItemsText(o.items),
+        r0(x.disc),
+        r0(x.gift),
+      ]);
+    });
     downloadCsv(rows, `門市損益報表_${periodLabel}.csv`);
     onExported?.();
   };
@@ -2360,8 +3321,11 @@ function POSDashboard({
               {s.noCostCount} 筆算不出成本 · {fmt$(s.noCostRev)} 未計毛利
             </Tag>
           )}
+          {/* 點了直接到訂單表看虧損的那幾筆（以前要自己往下捲、再勾一次） */}
           {s.lossCount > 0 && (
-            <Tag v="bad">虧損 {s.lossCount} 筆</Tag>
+            <Tag v="bad" style={{ cursor: "pointer" }} onClick={() => showLossOrders()}>
+              虧損 {s.lossCount} 筆
+            </Tag>
           )}
           {s.estCount > 0 && (
             <Tag v="warn">
@@ -2427,7 +3391,7 @@ function POSDashboard({
               <span className="m-hide">
                 營收 {fmt$(s.rev)}（{scopeLabel || "未勾選通路"}） ｜{" "}
               </span>
-              {s.valid} 筆 ｜ 客單 {fmt$(s.aov)}
+              {s.valid} 筆 ｜ 客單價 {fmt$(s.aov)}
               {s.coveredRev > 0
                 ? ` ｜ 單筆平均淨利 ${fmt$(
                     s.coveredNet / Math.max(1, s.valid - s.noCostCount)
@@ -2574,11 +3538,13 @@ function POSDashboard({
       <div className="g3 f2">
         <PosKpi
           className="m-hide"
-          label={`門市營收（${scopeLabel || "未勾選通路"}）`}
+          label={`營收（${scopeLabel || "未勾選通路"}）`}
           value={fmt$(s.rev)}
-          sub={`${s.valid} 筆 ｜ 客單 ${fmt$(s.aov)}${
-            s.cancelledTotal > 0 ? ` ｜ 取消 ${fmt$(s.cancelledTotal)}` : ""
-          }`}
+          sub={segs(
+            `${s.valid} 筆`,
+            `客單價 ${fmt$(s.aov)}`,
+            s.cancelledTotal > 0 && `取消 ${fmt$(s.cancelledTotal)}`
+          )}
         />
         <PosKpi
           label="毛利率（無平台抽成）"
@@ -2610,8 +3576,8 @@ function POSDashboard({
           color={s.coveredRev > 0 ? netColor : "var(--t4)"}
         />
       </div>
-      {/* 通路分組 */}
-      <div className="f0" style={posCard}>
+      {/* 通路分組（id 是總覽「詳細分析」跳過來的落點） */}
+      <div id="sec-channels" className="f0" style={posCard}>
         <div
           style={{
             display: "flex",
@@ -2665,8 +3631,8 @@ function POSDashboard({
                 <th style={{ ...cth, textAlign: "left" }}>通路</th>
                 <th style={cth}>營收</th>
                 <th style={cth}>佔比</th>
-                <th style={cth}>筆數</th>
-                <th style={cth}>客單</th>
+                <th style={cth}>訂單數</th>
+                <th style={cth}>客單價</th>
                 <th style={cth}>毛利率</th>
                 <th style={cth}>淨利率</th>
                 <th style={cth}>成本覆蓋</th>
@@ -2689,6 +3655,7 @@ function POSDashboard({
                 return (
                   <React.Fragment key={c.key}>
                   <tr
+                    id={`pos-ch-${c.key}`}
                     {...tapRow(tapCh, openCh === c.key, () =>
                       setOpenCh((p) => (p === c.key ? null : c.key))
                     )}
@@ -2791,8 +3758,8 @@ function POSDashboard({
                       items={[
                         ["淨利", c.coveredRev > 0 ? fmt$(c.coveredNet) : "—"],
                         ["毛利率", c.coveredRev > 0 ? fmtP(gm) : "—"],
-                        ["筆數", `${c.orders} 筆`],
-                        ["客單", c.orders > 0 ? fmt$(c.rev / c.orders) : "—"],
+                        ["訂單數", `${c.orders} 筆`],
+                        ["客單價", c.orders > 0 ? fmt$(c.rev / c.orders) : "—"],
                         [
                           "佔比",
                           chTotal.rev > 0 && !c.excluded ? fmtP(c.rev / chTotal.rev) : "—",
@@ -2914,7 +3881,7 @@ function POSDashboard({
       </div>
 
       {/* ── 單筆訂單決策明細（版型同官網／蝦皮：標題＋虧損數、匯出、搜尋、只看虧損、可排序、展開、分頁） ── */}
-      <div className="f5" style={posCard}>
+      <div id="sec-orders" className="f5" style={posCard}>
         <Fold
           id="ord"
           title="單筆訂單明細"
@@ -2962,32 +3929,12 @@ function POSDashboard({
             <Btn onClick={exportCsv}>
               <Download size={12} /> 匯出報表
             </Btn>
-            <div className="m-full" style={{ position: "relative" }}>
-              <Search
-                size={13}
-                color="var(--t4)"
-                style={{
-                  position: "absolute",
-                  left: 10,
-                  top: "50%",
-                  transform: "translateY(-50%)",
-                }}
-              />
-              <input
-                type="text"
-                placeholder="搜尋單號／備註／商品..."
-                aria-label="搜尋門市訂單"
+            <div className="m-full" style={{ width: 300 }}>
+              <SearchBox
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
-                style={{
-                  ...inp,
-                  width: 200,
-                  textAlign: "left",
-                  paddingLeft: 30,
-                  borderRadius: 10,
-                  padding: "7px 12px 7px 30px",
-                  fontSize: 12,
-                }}
+                onChange={setQ}
+                placeholder="搜尋單號／備註／商品／規格..."
+                label="搜尋門市訂單"
               />
             </div>
             <label
@@ -3004,7 +3951,7 @@ function POSDashboard({
               <input
                 type="checkbox"
                 checked={lossOnly}
-                onChange={(e) => setLossOnly(e.target.checked)}
+                onChange={(e) => setLoss(e.target.checked)}
                 style={{ accentColor: "var(--dn)" }}
               />{" "}
               只看虧損（本期）
@@ -3012,6 +3959,7 @@ function POSDashboard({
           </div>
         </div>
         <div
+          ref={ordBox}
           style={{
             overflowX: "auto",
             overflowY: "auto",
@@ -3028,8 +3976,8 @@ function POSDashboard({
             <thead>
               <tr>
                 <SortTh sortKey="date" currentSort={sort} onSort={onSort}>
-                  {/* 手機這一欄只放日期與通路，單號點開看 */}
-                  <span className="m-hide">單號</span>
+                  {/* 手機這一欄只放日期與通路，單號點開看。按這裡是照日期排，欄名兩個都寫 */}
+                  <span className="m-hide">日期／單號</span>
                   <span className="m-inl">日期</span>
                 </SortTh>
                 <th scope="col" style={{ ...th, textAlign: "left" }}>
@@ -3071,12 +4019,18 @@ function POSDashboard({
                     ? "疑似單價／數量顛倒：有商品單價≤1 元、數量>100（總價打進數量欄），成本被放大，請到 POS 修單"
                     : "毛利率異常高：可能是開單沒選克數規格（總價打在數量 1 上）";
                   const items = o.items || [];
-                  const summary =
-                    items.length === 0
-                      ? "（無明細）"
-                      : items.length === 1
-                      ? items[0].name
-                      : `${items[0].name} 等 ${items.length} 件`;
+                  /* 只看虧損時，淨利下面多一行小字寫虧在哪 */
+                  const facts =
+                    lossOnly && isLoss
+                      ? lossFacts({
+                          rev: o.revenue,
+                          cost: o.oCost,
+                          fee: o.payFee || 0,
+                          opx: o.opx,
+                          tax: o.taxAmt,
+                          ...orderExtras("pos", o, costsEff, ratios),
+                        })
+                      : null;
                   return (
                     <React.Fragment key={o.orderId}>
                       <tr
@@ -3149,21 +4103,8 @@ function POSDashboard({
                             {o.payMethod || "—"}
                           </div>
                         </td>
-                        <td style={{ ...td2, maxWidth: 200 }}>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 600,
-                              color: items.length ? "var(--t2)" : "var(--wn)",
-                              whiteSpace: "nowrap",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              maxWidth: 190,
-                            }}
-                            title={items.map((i) => i.name).join("、")}
-                          >
-                            {summary}
-                          </div>
+                        <td style={{ ...td2, maxWidth: 200 }} title={orderItemsText(items)}>
+                          <OrderItemsCell items={items} />
                         </td>
                         <td
                           style={{
@@ -3205,9 +4146,11 @@ function POSDashboard({
                               {fmt$(o.gp)}
                               <span
                                 style={{
+                                  display: "block",
                                   fontSize: 10,
+                                  fontWeight: 500,
                                   color: suspect ? "var(--wn)" : "var(--t3)",
-                                  marginLeft: 4,
+                                  marginTop: 2,
                                 }}
                               >
                                 {fmtP(gm)}
@@ -3222,11 +4165,12 @@ function POSDashboard({
                             textAlign: "right",
                             fontFamily: mono,
                             fontWeight: 800,
+                            /* 賺的用綠字，跟點開的明細、跟另外兩頁一樣（紫色留給分頁與勾選） */
                             color: o.missCost
                               ? "var(--t4)"
                               : isLoss
                               ? "var(--dn)"
-                              : accentColor,
+                              : "var(--up)",
                           }}
                         >
                           {o.missCost ? "—" : fmt$(o.net)}
@@ -3239,6 +4183,7 @@ function POSDashboard({
                               ⚠
                             </span>
                           ) : null}
+                          {facts && <LossFacts facts={facts} />}
                         </td>
                         <td
                           style={{ ...td2, textAlign: "right", fontSize: 10 }}
@@ -3300,7 +4245,18 @@ function POSDashboard({
                     colSpan={9}
                     style={{ ...td2, textAlign: "center", color: "var(--t3)", padding: 40 }}
                   >
-                    找不到符合條件的訂單
+                    {/* 有單、但通路都沒勾：說清楚是勾選的關係，不是沒匯入 */}
+                    {data.orderList.length > 0 && visibleOrders.length === 0 ? (
+                      "目前勾選的通路沒有訂單，要看其他通路請在上面的通路拆解勾起來"
+                    ) : (
+                      <NoOrders
+                        hasOrders={visibleOrders.length > 0}
+                        single={sY !== "All" && sY !== "Custom" && sM !== "All"}
+                        query={dq}
+                        lossOnly={lossOnly}
+                        onClear={clearOrdFilter}
+                      />
+                    )}
                   </td>
                 </tr>
               )}
@@ -3389,6 +4345,66 @@ function POSDashboard({
   );
 }
 
+/* ─── 總覽用的小工具（2026-12-23 全掃）──────────────────────────── */
+const OV_PLATS = [
+  { k: "sl", name: "官網", id: "shopline" },
+  { k: "sp", name: "蝦皮", id: "shopee" },
+  { k: "pos", name: "門市", id: "pos" },
+];
+/* 往前推 n 個月："2026-01" 往前 1 個月＝"2025-12" */
+const ymBack = (ym, n) => {
+  const d = new Date(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)) - 1 - n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+};
+/* 這個月還沒匯入的平台：以前有資料、這個月一筆有效單都沒有。
+   從來沒有資料的平台（門市 2026-08 才開始）不算「還沒匯」 */
+const missingPlats = (byPlat, ym) =>
+  OV_PLATS.filter(({ k }) => {
+    const m = byPlat?.[k] || {};
+    return (
+      !(maxDayOf(m[ym]) > 0) &&
+      Object.keys(m).some((x) => x < ym && maxDayOf(m[x]) > 0)
+    );
+  });
+/* 這批單有沒有全部鎖好（跟平台頁的鎖定鈕同一個判斷；門市沒對到明細的單只要參數有凍結就算） */
+const ordersLocked = (list, isPos) =>
+  (list || []).every(
+    (o) =>
+      !!o.snapshotFeeParams &&
+      (o.items?.length
+        ? o.items.every((i) => Object.prototype.hasOwnProperty.call(i, "snapshotCost"))
+        : isPos)
+  );
+/* 虧損單：幾張、合計虧多少、最大一張虧多少 */
+const lossStat = (nets) => {
+  const l = nets.filter((v) => v < 0);
+  return { n: l.length, sum: -l.reduce((s, v) => s + v, 0), max: l.length ? -Math.min(...l) : 0 };
+};
+const lossText = ({ n, sum, max }) =>
+  n > 1
+    ? `${n} 筆虧損訂單，合計虧 ${fmt$(sum)}（最大一筆 ${fmt$(max)}）`
+    : `${n} 筆虧損訂單，虧 ${fmt$(sum)}`;
+/* 五個通路低於目標的缺口超過這個金額才提醒，小額的不列 */
+const CH_GAP_MIN = 5000;
+/* 趨勢圖的兩條軸：左邊營收、右邊淨利，格線共用、0 對齊。0 以上固定四格；淨利有負的，兩邊往下加一樣多格 */
+const niceStep = (v) => {
+  const p = 10 ** Math.floor(Math.log10(v));
+  return ([1, 1.5, 2, 2.5, 3, 4, 5, 6, 8].find((x) => x * p >= v) || 10) * p;
+};
+/* 軸上的金額用「萬」：150萬、1.5萬 */
+const fmtWan = (v) =>
+  Math.abs(v) >= 10000 ? `${Math.round(v / 1000) / 10}萬` : `${Math.round(v)}`;
+const trendAxes = (data) => {
+  const nets = data.map((d) => d.net).filter((v) => Number.isFinite(v));
+  const low = -Math.min(0, ...nets);
+  const revStep = niceStep(Math.max(4, ...data.map((d) => d.total)) / 4);
+  let netStep = niceStep(Math.max(4, ...nets) / 4);
+  if (low > netStep * 2) netStep = niceStep(low / 2);
+  const down = Math.ceil(low / netStep);
+  const idx = Array.from({ length: down + 5 }, (_, i) => i - down);
+  return { rev: idx.map((i) => i * revStep), net: idx.map((i) => i * netStep) };
+};
+
 /* ─── Overview Dashboard ────────────────────────────────────── */
 function OverviewDashboard({
   syncing,
@@ -3406,6 +4422,7 @@ function OverviewDashboard({
   monthlyByPlatform,
   theme,
   onNavigate,
+  onPickMonth,
   sY,
   sM,
   range,
@@ -3420,17 +4437,17 @@ function OverviewDashboard({
   /* 總覽六通路表：這個寬度以下會收欄，點列才有得看（斷點跟 CSS 的 .tb-ov 收欄一致） */
   const tapCh = useIsNarrow("(max-width:960.98px)");
   const [openCh, setOpenCh] = useState(null);
+  /* 熱銷排行照什麼排：qty＝件數、gp＝毛利 */
+  const [rankBy, setRankBy] = useState("qty");
   /* 圖表色塊（進度條、圓餅、圖例方塊、卡片左緣、長條、趨勢線）。深色這一組 2026-11-14 改版：
      彩度壓到 OKLCH C≈0.10、明度 0.58–0.66（比當文字用的 --accent 那組沉），在卡片底 #262624 上
      對比 3.3–5.1:1。只當色塊用，不當字色（字用 t1／t2／t3 或狀態色） */
   const greenC = isDark ? "#63A471" : "#1A6B3C";
   const spC = isDark ? "#A9683F" : "#EE4D2D";
   const posC = isDark ? "#856BAC" : "#7B5EA7";
-  const goldC = isDark ? "#AC8E44" : "#8B6914";
-  /* 少數地方把這幾個顏色當「字」用（六通路表的「老闆關係單」標籤、趨勢圖提示框的淨利）：
+  /* 少數地方把這幾個顏色當「字」用（六通路表的「老闆關係單」標籤）：
      深色的色塊色當字只有 3.4–4.3:1，字另外用提亮的那一階（≥6:1）；淺色兩者同一個值 */
   const posTextC = isDark ? "#B8A1DB" : posC;
-  const goldTextC = isDark ? "#CDA85F" : goldC;
   const gridC = isDark ? "rgba(240,238,230,0.06)" : "rgba(0,0,0,0.05)";
 
   /* 門市在總覽一律「六通路全算」（不受門市頁的計入勾選影響）；
@@ -3503,261 +4520,338 @@ function OverviewDashboard({
       ? `${sY}年`
       : `${sY}/${sM}`;
 
+  /* 選的是單一月份才有值（歷年、全月份、自訂區間都是 null） */
+  const ym = sY !== "Custom" && sY !== "All" && sM !== "All" ? `${sY}-${sM}` : null;
+  const thisYm = `${nowYM().y}-${nowYM().m}`;
+  /* 雲端還在下載時不判斷，免得把還沒載到說成還沒匯 */
+  const missing = useMemo(() => {
+    if (!ym || syncing) return [];
+    /* 匯過了、只是單子全部取消或退款的，不算還沒匯 */
+    const raw = { sl: slOrders, sp: spOrders, pos: posOrders };
+    return missingPlats(monthlyByPlatform, ym).filter(
+      (p) => !Object.values(raw[p.k] || {}).some((o) => String(o.date || "").startsWith(ym))
+    );
+  }, [ym, syncing, monthlyByPlatform, slOrders, spOrders, posOrders]);
+  const isMissing = (k) => missing.some((p) => p.k === k);
+  /* 三張平台卡的「淨利率比上月」：當月還沒過完，上月也只算到同一天（跟上面比上月同一個算法） */
+  const prevRate = (k) => {
+    if (!ym) return null;
+    const src = monthlyByPlatform?.[k] || {};
+    const prevYm = ymBack(ym, 1);
+    const last = ym === thisYm ? maxDayOf(src[ym]) : 0;
+    const m0 =
+      last > 0 && last < daysInYm(ym)
+        ? sumDaysNet(src[prevYm], Math.min(last, daysInYm(prevYm)))
+        : monthAll(src[prevYm]);
+    if (!m0) return null;
+    const m = sameComm(src[ym], m0);
+    /* 門市這張卡只看現場零售 */
+    const [net, rev] = k === "pos" ? [m.rNet, m.rRev] : [m.net, m.rev];
+    return rev > 0
+      ? { r: roundRate(net / rev), cut: last > 0 && last < daysInYm(ym), noComm: !!m.noComm }
+      : null;
+  };
+  const showPrev = OV_PLATS.some((p) => prevRate(p.k) !== null);
+
   const alerts = useMemo(() => {
     const list = [];
-    if (slD && slD.valid > 0 && roundRate(slD.trueNetMargin) < slD.targetNetRate)
-      list.push({
-        level: "warn",
-        platform: "官網",
-        msg: `淨利率 ${fmtP(slD.trueNetMargin)} 低於目標 ${fmtP(
-          slD.targetNetRate
-        )}，差距 ${Math.abs(slD.gapVal).toFixed(2)}%`,
+    /* amt＝金額，同一個顏色裡大的排前面；go＝點下去到哪裡，沒有對應清單的不給 go、也就不能點 */
+    const add = (level, platform, msg, amt, go) =>
+      list.push({ level, platform, msg, amt: amt || 0, go: go || null });
+    const under = (m, target, gap) =>
+      `淨利率 ${fmtP(m)} 低於目標 ${fmtP(target)}，差 ${(
+        (target - roundRate(m)) *
+        100
+      ).toFixed(2)}%（約 ${fmt$(gap)}）`;
+    if (slD && slD.valid > 0 && roundRate(slD.trueNetMargin) < slD.targetNetRate) {
+      const gap = slD.targetNetRate * slD.rev - slD.net;
+      add("warn", "官網", under(slD.trueNetMargin, slD.targetNetRate, gap), gap, {
+        id: "shopline",
       });
-    if (spS && spS.validN > 0 && roundRate(spS.netMargin) < spS.targetNet)
-      list.push({
-        level: "warn",
-        platform: "蝦皮",
-        msg: `淨利率 ${fmtP(spS.netMargin)} 低於目標 ${fmtP(
-          spS.targetNet
-        )}，差距 ${((spS.targetNet - spS.netMargin) * 100).toFixed(2)}%`,
-      });
+    }
+    if (spS && spS.validN > 0 && roundRate(spS.netMargin) < spS.targetNet) {
+      const gap = spS.targetNet * spS.tG - spS.afterComm;
+      add("warn", "蝦皮", under(spS.netMargin, spS.targetNet, gap), gap, { id: "shopee" });
+    }
 
-    /* lossCount 在 slData 最外層，不在 summary（以前讀 slD.lossCount 永遠 undefined，
-       8 月官網 60 筆虧損單在總覽一條都沒報）（F19） */
-    if (slData?.lossCount > 0)
-      list.push({
-        level: "info",
-        platform: "官網",
-        msg: `本期有 ${slData.lossCount} 筆虧損訂單`,
-      });
-    if (spS && spS.lossN > 0)
-      list.push({
-        level: "info",
-        platform: "蝦皮",
-        msg: `本期有 ${spS.lossN} 筆虧損訂單`,
-      });
+    /* 虧損單：紅色跟平台頁的「虧損 N 筆」一致；寫出金額，才看得出哪一條可以不理 */
+    /* 缺成本的單算不出盈虧，不算進來，點進去的清單才會一樣多 */
+    const slLoss = lossStat((slData?.orderList || []).filter((o) => !o.missCost).map((o) => o.net));
+    if (slLoss.n > 0)
+      add("error", "官網", lossText(slLoss), slLoss.sum, { id: "shopline", to: "loss" });
+    const spLoss = lossStat(
+      (spData?.orderList || []).filter((o) => !o.missCost).map((o) => o.finalNetProfit)
+    );
+    if (spLoss.n > 0)
+      add("error", "蝦皮", lossText(spLoss), spLoss.sum, { id: "shopee", to: "loss" });
     if (slD && slD.returnRate > 0.05)
-      list.push({
-        level: "warn",
-        platform: "官網",
-        msg: `退貨率 ${fmtP(slD.returnRate)}（${
-          slD.returnCount
-        } 筆），高於 5% 警戒線`,
-      });
+      add(
+        "warn",
+        "官網",
+        `退貨率 ${fmtP(slD.returnRate)}（${slD.returnCount} 筆），高於 5% 警戒線`,
+        slD.returnRev
+      );
     if (spS && spS.refundN > 0)
-      list.push({
-        level: "info",
-        platform: "蝦皮",
-        msg: `本期排除 ${spS.refundN} 筆退貨／退款訂單（${fmt$(
-          spS.refundG
-        )} 未計入營收）`,
-      });
+      add(
+        "info",
+        "蝦皮",
+        `本期排除 ${spS.refundN} 筆退貨／退款訂單（${fmt$(spS.refundG)} 未計入營收）`,
+        spS.refundG
+      );
     /* 只算「本期有列沒凍結快照成本」的品項：已鎖月份的淨利用的是快照，
-       改名後的舊鍵現值是 0 也不影響，以前照樣亮紅字、還跟平台頁矛盾（F21） */
-    if (
-      slData?.matrixList?.some(
+       改名後的舊鍵現值是 0 也不影響，以前照樣亮紅字、還跟平台頁矛盾（F21）。
+       沒填成本會讓所有數字失真，排在最前面 */
+    [
+      ["官網", "shopline", slData?.matrixList, slCosts, slData?.orderList],
+      ["蝦皮", "shopee", spData?.uniqueProducts, spCosts, spData?.orderList],
+    ].forEach(([name, id, items, costs, orders]) => {
+      /* 整期都鎖定了就不再提醒補成本（老闆 2026-09-03） */
+      if (ordersLocked(orders, false)) return;
+      const n = (items || []).filter(
         (p) =>
           p.soldQty > 0 &&
           p.unsnapped !== false &&
-          (!slCosts[p.key] || Number(slCosts[p.key]) === 0)
-      )
-    )
-      list.push({
-        level: "error",
-        platform: "官網",
-        msg: "有商品成本未填，淨利計算可能偏高",
-      });
-    if (
-      spData?.uniqueProducts?.some(
-        (p) =>
-          p.soldQty > 0 &&
-          p.unsnapped !== false &&
-          (!spCosts[p.key] || Number(spCosts[p.key]) === 0)
-      )
-    )
-      list.push({
-        level: "error",
-        platform: "蝦皮",
-        msg: "有商品成本未填，淨利計算可能偏高",
-      });
-    /* 門市（現場零售）對門市統一目標；算不出成本的單、虧損單（六通路）、經銷單淨利 */
+          (!costs[p.key] || Number(costs[p.key]) === 0)
+      ).length;
+      if (n > 0)
+        add("error", name, `${n} 項商品沒填成本，淨利會算得偏高`, Number.MAX_SAFE_INTEGER, {
+          id,
+          to: "miss",
+        });
+    });
+    /* 門市（現場零售）對門市統一目標；算不出成本的單、虧損單（六通路）、其他五通路的淨利 */
     {
       const r = posCh.find((c) => c.key === "retail");
       const rm = r && r.coveredRev > 0 ? r.coveredNet / r.coveredRev : null;
-      if (rm !== null && roundRate(rm) < posTarget)
-        list.push({
-          level: "warn",
-          platform: "門市",
-          msg: `現場零售淨利率 ${fmtP(rm)} 低於門市目標 ${fmtP(
-            posTarget
-          )}，差距 ${((posTarget - rm) * 100).toFixed(2)}%`,
+      if (rm !== null && roundRate(rm) < posTarget) {
+        const gap = posTarget * r.coveredRev - r.coveredNet;
+        add("warn", "門市", `現場零售${under(rm, posTarget, gap)}`, gap, {
+          id: "pos",
+          to: "channels",
         });
+      }
     }
-    if (posS && posS.noCostCount > 0)
-      list.push({
-        level: roundRate(posS.coverage) < 0.6 ? "error" : "warn",
+    const posList = posData?.orderList || [];
+    if (posS && posS.noCostCount > 0 && !ordersLocked(posList, true)) {
+      /* 講清楚要補什麼：幾項商品沒填成本，還是整張單沒有商品明細 */
+      const nItem = (posData?.matrixList || []).filter(
+        (p) => p.soldQty > 0 && p.missRev !== undefined
+      ).length;
+      const nBare = posList.filter((o) => o.missCost && !o.items?.length).length;
+      const why = [
+        nItem ? `${nItem} 項商品沒填成本` : "",
+        nBare ? `${nBare} 筆沒有商品明細` : "",
+      ]
+        .filter(Boolean)
+        .join("、");
+      add(
+        roundRate(posS.coverage) < 0.6 ? "error" : "warn",
         /* posS 是六通路合計，不是「門市（現場零售）」那張卡（2026-11-03 稽核） */
-        platform: "門市六通路",
-        msg: `${posS.noCostCount} 筆（${fmt$(
+        "門市六通路",
+        `${why || "有商品算不出成本"}：${posS.noCostCount} 筆訂單（${fmt$(
           posS.noCostRev
-        )}）算不出成本：品項是「茶葉」等泛稱或缺明細——只計營收、不計淨利，成本覆蓋率 ${fmtP(
-          posS.coverage
-        )}`,
-      });
-    if (posS && posS.lossCount > 0)
-      list.push({
-        level: "info",
-        platform: "門市六通路",
-        msg: `本期有 ${posS.lossCount} 筆虧損訂單`,
-      });
-    {
-      const dealer = posCh.find((c) => c.key === "dealer");
-      const dm = dealer && dealer.coveredRev > 0 ? dealer.coveredNet / dealer.coveredRev : null;
-      /* 虧損就說虧損（8 月經銷 −3.82% 以前被寫成「接近打平」）（F34） */
-      if (dm !== null && dm < 0)
-        list.push({
-          level: "error",
-          platform: "門市",
-          msg: `經銷·老客價 虧損 ${fmt$(-dealer.coveredNet)}（淨利率 ${fmtP(dm)}，${
-            dealer.orders
-          } 筆 ${fmt$(dealer.rev)}）`,
-        });
-      else if (dm !== null && dm < 0.05)
-        list.push({
-          level: "warn",
-          platform: "門市",
-          msg: `經銷·老客價 淨利率僅 ${fmtP(dm)}（${dealer.orders} 筆 ${fmt$(
-            dealer.rev
-          )}），接近打平`,
-        });
+        )}）只算營收、不算淨利，成本覆蓋率 ${fmtP(posS.coverage)}`,
+        posS.noCostRev,
+        /* 全部都是「沒有明細」的單，就沒有品項可以補成本 */
+        posList.some((o) => o.missCost && o.items?.length)
+          ? { id: "pos", to: "miss" }
+          : null
+      );
+    }
+    const posLossList = posList.filter((o) => !o.missCost && o.net < 0);
+    if (posLossList.length > 0) {
+      /* 門市頁的訂單表只列「勾選計入」的通路：有沒勾的就先講會少幾筆，不替他勾（勾選會改門市頁的數字） */
+      const hid = posLossList.filter((o) => o.excludedCh).length;
+      const st = lossStat(posLossList.map((o) => o.net));
+      add(
+        "error",
+        "門市六通路",
+        lossText(st) +
+          (hid
+            ? `；其中 ${hid} 筆的通路在門市頁沒勾選計入，${
+                hid === st.n ? "要先勾選才列得出來" : `點進去只列 ${st.n - hid} 筆`
+              }`
+            : ""),
+        st.sum,
+        { id: "pos", to: hid === st.n ? "channels" : "loss" }
+      );
+    }
+    /* 其他五通路跟六通路表同一個目標：缺口夠大才列。經銷另外兩句照舊：
+       虧損就說虧損（8 月經銷 −3.82% 以前被寫成「接近打平」）（F34）、低於 5% 說接近打平 */
+    posCh.forEach((c) => {
+      if (c.key === "retail" || !(c.coveredRev > 0)) return;
+      const m = c.coveredNet / c.coveredRev;
+      const gap = posTarget * c.coveredRev - c.coveredNet;
+      const dealer = c.key === "dealer";
+      const sales = `${c.orders} 筆 ${fmt$(c.rev)}`;
+      /* 有虧損單就直接列那個通路的虧損單；沒有、或沒勾選計入的，到通路表去看 */
+      const go =
+        !c.excluded && c.lossCount > 0
+          ? { id: "pos", to: "loss", q: c.label }
+          : { id: "pos", to: "channels" };
+      if (m < 0 && (dealer || gap >= CH_GAP_MIN))
+        add(
+          "error",
+          c.label,
+          `整個通路虧損 ${fmt$(-c.coveredNet)}（淨利率 ${fmtP(m)}，${sales}）`,
+          -c.coveredNet,
+          go
+        );
+      else if (dealer && m < 0.05)
+        add("warn", c.label, `淨利率只有 ${fmtP(m)}（${sales}），接近打平`, gap, go);
+      else if (roundRate(m) < posTarget && gap >= CH_GAP_MIN)
+        add("warn", c.label, under(m, posTarget, gap), gap, go);
+    });
+    /* 過完的月份還沒匯、還沒鎖：沒鎖的月份改成本或營業費時，淨利會跟著變。
+       當月不提醒（本來就還沒鎖）；全部鎖好就沒有這幾條 */
+    if (ym && ym < thisYm && !syncing) {
+      const lists = { sl: slData?.orderList, sp: spData?.orderList, pos: posList };
+      const mon = `${Number(sM)} 月`;
+      const noFile = OV_PLATS.filter((p) => missing.some((x) => x.k === p.k));
+      const open = OV_PLATS.filter(
+        (p) =>
+          !noFile.includes(p) &&
+          lists[p.k]?.length &&
+          !ordersLocked(lists[p.k], p.k === "pos")
+      );
+      /* 幾個平台同一件事併成一條，點了先到第一個 */
+      const names = (l) => l.map((p) => p.name).join("、");
+      if (noFile.length)
+        add("info", names(noFile), `${mon}的報表還沒匯入`, 0, { id: noFile[0].id });
+      if (open.length)
+        add(
+          "info",
+          names(open),
+          `${mon}還沒鎖定，之後改成本或營業費，${mon}的淨利也會跟著變`,
+          0,
+          { id: open[0].id }
+        );
     }
     /* 月中 run-rate 預警：檢視「本月」且已過 7 日，用上月同期進度對比，
        落後 10% 以上提前示警，不必等月底才發現 */
-    if (sY !== "Custom" && sY !== "All" && sM !== "All") {
+    if (ym && ym === thisYm) {
       const now = new Date();
-      const curYm = `${now.getFullYear()}-${String(
-        now.getMonth() + 1
-      ).padStart(2, "0")}`;
-      if (`${sY}-${sM}` === curYm) {
-        /* 進度基準用「已匯入資料的最後一天」而非今天：
-           報表是手動匯入的，晚幾天看不該被誤判為落後。
-           三通路各自取匯入進度、只拿「本月已有資料的通路」來比，且分子分母同一組通路
-           （門市通常月底才匯，若本月還沒匯就不納入比較，不會把 pace 壓到 0） */
-        const lastOf = (src) => {
-          let d0 = 0;
-          Object.values(src || {}).forEach((o) => {
-            const d = String(o.date || "");
-            if (d.startsWith(curYm)) {
-              const dd = Number(d.substring(8, 10)) || 0;
-              if (dd > d0) d0 = dd;
-            }
-          });
-          return d0;
-        };
-        const mNum = Number(sM);
-        const prevYm =
-          mNum === 1
-            ? `${Number(sY) - 1}-12`
-            : `${sY}-${String(mNum - 1).padStart(2, "0")}`;
-        /* 分子分母同一組平台、截在同一天（2026-09-23 盤查 F18）：以前分母截在最慢那個平台
-           的匯入日，分子卻是各平台匯到哪天算到哪天，門市晚匯時 pace 被灌成 181%。
-           上月沒資料的平台也不進比較（門市首月那種） */
-        const plats = [
-          { k: "sl", last: lastOf(slOrders) },
-          { k: "sp", last: lastOf(spOrders) },
-          { k: "pos", last: lastOf(posOrders) },
-        ].filter(
-          (p) => p.last > 0 && (monthlyByPlatform?.[p.k]?.[prevYm]?.rev || 0) > 0
+      /* 進度基準用「已匯入資料的最後一天」而非今天：
+         報表是手動匯入的，晚幾天看不該被誤判為落後。
+         三通路各自取匯入進度、只拿「本月已有資料的通路」來比，且分子分母同一組通路
+         （門市通常月底才匯，若本月還沒匯就不納入比較，不會把 pace 壓到 0） */
+      const lastOf = (src) => {
+        let d0 = 0;
+        Object.values(src || {}).forEach((o) => {
+          const d = String(o.date || "");
+          if (d.startsWith(ym)) {
+            const dd = Number(d.substring(8, 10)) || 0;
+            if (dd > d0) d0 = dd;
+          }
+        });
+        return d0;
+      };
+      const prevYm = ymBack(ym, 1);
+      /* 分子分母同一組平台、截在同一天（2026-09-23 盤查 F18）：以前分母截在最慢那個平台
+         的匯入日，分子卻是各平台匯到哪天算到哪天，門市晚匯時 pace 被灌成 181%。
+         上月沒資料的平台也不進比較（門市首月那種） */
+      const plats = [
+        { k: "sl", last: lastOf(slOrders) },
+        { k: "sp", last: lastOf(spOrders) },
+        { k: "pos", last: lastOf(posOrders) },
+      ].filter(
+        (p) => p.last > 0 && (monthlyByPlatform?.[p.k]?.[prevYm]?.rev || 0) > 0
+      );
+      const lastDay = plats.length ? Math.min(...plats.map((p) => p.last)) : 0;
+      const effDay = Math.min(now.getDate(), lastDay);
+      const prevDays = daysInYm(prevYm);
+      const sumPlat = (mo, upto) =>
+        plats.reduce(
+          (s, p) => s + (sumDays(monthlyByPlatform?.[p.k]?.[mo], upto)?.rev || 0),
+          0
         );
-        const lastDay = plats.length ? Math.min(...plats.map((p) => p.last)) : 0;
-        const effDay = Math.min(now.getDate(), lastDay);
-        const prevDays = daysInYm(prevYm);
-        const sumPlat = (ym, upto) =>
-          plats.reduce(
-            (s, p) => s + (sumDays(monthlyByPlatform?.[p.k]?.[ym], upto)?.rev || 0),
-            0
+      const curRev = sumPlat(ym, effDay);
+      /* 基期＝上月 1～同一天（上月較短就到月底），實際逐日加總而不是整月按天數折算 */
+      const prevRev = sumPlat(prevYm, Math.min(effDay, prevDays));
+      if (effDay >= 7 && prevRev > 0 && curRev > 0) {
+        const pace = curRev / prevRev;
+        if (pace < 0.9)
+          add(
+            "warn",
+            "全公司",
+            `本月營收進度僅為上月同期的 ${(pace * 100).toFixed(
+              0
+            )}%（依已匯入資料，截至 ${effDay} 日），留意月底達成`,
+            prevRev - curRev
           );
-        const curRev = sumPlat(curYm, effDay);
-        /* 基期＝上月 1～同一天（上月較短就到月底），實際逐日加總而不是整月按天數折算 */
-        const prevRev = sumPlat(prevYm, Math.min(effDay, prevDays));
-        if (effDay >= 7 && prevRev > 0 && curRev > 0) {
-          const pace = curRev / prevRev;
-          if (pace < 0.9)
-            list.push({
-              level: "warn",
-              platform: "全公司",
-              msg: `本月營收進度僅為上月同期的 ${(pace * 100).toFixed(
-                0
-              )}%（依已匯入資料，截至 ${effDay} 日），留意月底達成`,
-            });
-          else if (pace >= 1.1)
-            list.push({
-              level: "info",
-              platform: "全公司",
-              msg: `本月營收進度為上月同期的 ${(pace * 100).toFixed(
-                0
-              )}%（截至 ${effDay} 日），超前上月步調`,
-            });
-        }
+        else if (pace >= 1.1)
+          add(
+            "info",
+            "全公司",
+            `本月營收進度為上月同期的 ${(pace * 100).toFixed(
+              0
+            )}%（截至 ${effDay} 日），超前上月步調`,
+            curRev - prevRev
+          );
       }
     }
-    return list;
+    /* 紅→黃→藍，同色金額大的在前：以前照程式先後排，紅的可能落在最後一條 */
+    const rank = { error: 0, warn: 1, info: 2 };
+    return list.sort((a, b) => rank[a.level] - rank[b.level] || b.amt - a.amt);
   }, [
     posTarget,
     slD,
     spS,
     posS,
     posCh,
+    posData,
     slData,
     spData,
     slCosts,
     spCosts,
-    sY,
+    ym,
+    thisYm,
     sM,
+    syncing,
+    missing,
     monthlyByPlatform,
     slOrders,
     spOrders,
     posOrders,
   ]);
 
-  /* 同比／環比有一端沒門市資料（門市 2026-08 才上線）→ 不是同口徑，標出來
-     避免「新增一個通路」被讀成官網蝦皮成長 */
+  /* 跟上月、去年比的時候，兩邊的平台不一樣就標出來：只匯了一部分平台會看成衰退、
+     門市 2026-08 才上線會看成成長。只在那個比較真的有顯示時才標（老闆 2026-09-17 嫌字多） */
   const posCompareNote = useMemo(() => {
-    const pm = monthlyByPlatform?.pos;
-    if (!pm || sY === "All" || sY === "Custom") return null;
-    /* 只在「那個比較真的有顯示」時才標：基期連官網蝦皮都沒資料（例：2025 年沒匯），
-       同比本來就不會顯示，這時再標一行註腳等於在解釋不存在的數字（老闆 2026-09-17 嫌字多） */
-    const hasCo = (ym) =>
-      !!(monthlyByPlatform?.sl?.[ym] || monthlyByPlatform?.sp?.[ym]);
+    if (!monthlyByPlatform || sY === "All" || sY === "Custom") return null;
+    const has = (k, mo) => maxDayOf(monthlyByPlatform[k]?.[mo]) > 0;
     if (sM === "All") {
-      /* 年視圖：兩年門市的月份數不同＝同比非同口徑（2026 門市只有 8 月起）（F20） */
+      /* 年視圖：兩年門市的月份數不同＝範圍不同（2026 門市只有 8 月起）（F20） */
       const prevY = String(Number(sY) - 1);
-      const inY = (y) => Object.keys(pm).filter((k) => k.startsWith(y + "-")).length;
-      const prevHas = Object.keys({ ...monthlyByPlatform?.sl, ...monthlyByPlatform?.sp }).some(
+      const inY = (y) =>
+        Object.keys(monthlyByPlatform.pos || {}).filter((k) => k.startsWith(y + "-")).length;
+      const prevHas = Object.keys({ ...monthlyByPlatform.sl, ...monthlyByPlatform.sp }).some(
         (k) => k.startsWith(prevY + "-")
       );
       return prevHas && inY(sY) !== inY(prevY)
-        ? `※ 同比兩年門市月份數不同（今年 ${inY(sY)} 個月／去年 ${inY(prevY)} 個月），非同口徑`
+        ? `※ 門市今年有 ${inY(sY)} 個月、去年有 ${inY(prevY)} 個月的資料，比去年的範圍不一樣`
         : null;
     }
     const cur = `${sY}-${sM}`;
-    const curPos = !!pm[cur];
-    /* 本期連官網蝦皮都還沒資料＝PeriodCompare 根本不顯示，不要單獨標一行註腳（複審 B4） */
-    if (!curPos && !hasCo(cur)) return null;
-    const mNum = Number(sM);
-    const prevYm =
-      mNum === 1 ? `${Number(sY) - 1}-12` : `${sY}-${String(mNum - 1).padStart(2, "0")}`;
-    const yoyYm = `${Number(sY) - 1}-${sM}`;
-    /* 兩個方向都要標：本期有門市、基期沒有；或本期門市還沒匯、基期有（以前第二種直接 return null）（F20） */
-    const miss = [];
-    if (hasCo(prevYm) && !!pm[prevYm] !== curPos) miss.push("環比");
-    if (hasCo(yoyYm) && !!pm[yoyYm] !== curPos) miss.push("同比");
-    if (!miss.length) return null;
-    return curPos
-      ? `※ ${miss.join("／")}基期無門市資料，非同口徑`
-      : `※ 本期尚無門市資料，${miss.join("／")}非同口徑`;
+    /* 本期三個平台都還沒資料＝比較根本不顯示，不要單獨標一行（複審 B4） */
+    if (!OV_PLATS.some(({ k }) => has(k, cur))) return null;
+    const notes = [];
+    [
+      [ymBack(cur, 1), "比上月"],
+      [ymBack(cur, 12), "比去年"],
+    ].forEach(([base, word]) => {
+      if (!OV_PLATS.some(({ k }) => has(k, base))) return;
+      const names = (l) => l.map((p) => p.name).join("、");
+      /* 兩個方向都要標：本期還沒匯、基期有；或本期有、基期沒有（F20） */
+      const lack = OV_PLATS.filter(({ k }) => !has(k, cur) && has(k, base));
+      const extra = OV_PLATS.filter(({ k }) => has(k, cur) && !has(k, base));
+      if (lack.length) notes.push(`本期還沒有${names(lack)}的資料，${word}少算這一塊`);
+      if (extra.length)
+        notes.push(`${base.replace("-", "/")} 沒有${names(extra)}的資料，${word}多算這一塊`);
+    });
+    return notes.length ? `※ ${notes.join("；")}` : null;
   }, [monthlyByPlatform, sY, sM]);
-  /* 當月已匯入到第幾天（三平台各自最後一天取最小）：環比同比比同一天數（F17） */
+  /* 當月已匯入到第幾天（三平台各自最後一天取最小）：跟上月、去年比同一天數（F17） */
   const curLastDay = useMemo(() => {
     const n = nowYM();
     const ym = `${n.y}-${n.m}`;
@@ -3767,8 +4861,9 @@ function OverviewDashboard({
     return days.length ? Math.min(...days) : 0;
   }, [monthlyByPlatform]);
 
-  /* 月度趨勢固定顯示整年（或歷年最近 12 個月），不受單月篩選影響；
-     淨利線取自 allMonthly（已扣分潤）；自訂區間因非整月，不畫淨利線 */
+  /* 月度趨勢：從選的那年最後一個有資料的月份往前 12 個月（以前只取當年，
+     1 月只剩一根柱子），不受單月篩選影響；淨利線取自 allMonthly（已扣分潤）；
+     自訂區間照選的範圍，不是整月就不畫淨利線 */
   const trendData = useMemo(() => {
     const byMonth = {};
     const passPeriod = (d) => {
@@ -3777,7 +4872,7 @@ function OverviewDashboard({
         if (range?.to && d > range.to) return false;
         return true;
       }
-      if (sY && sY !== "All" && !d.startsWith(sY)) return false;
+      if (sY && sY !== "All" && d.slice(0, 4) > sY) return false;
       return true;
     };
     Object.values(slOrders || {}).forEach((o) => {
@@ -3820,17 +4915,28 @@ function OverviewDashboard({
       if (!byMonth[ym])
         byMonth[ym] = { month: ym, slRev: 0, spRev: 0, posRev: 0, posOtherRev: 0 };
       if (o.channel === "retail") byMonth[ym].posRev += g;
+      /* 經銷自己一段：量最大、淨利率又低，混在「其他通路」裡看不出它佔多少 */
+      else if (o.channel === "dealer")
+        byMonth[ym].posDealerRev = (byMonth[ym].posDealerRev || 0) + g;
       else byMonth[ym].posOtherRev += g;
     });
-    return Object.values(byMonth)
-      .sort((a, b) => a.month.localeCompare(b.month))
+    const all = Object.values(byMonth).sort((a, b) => a.month.localeCompare(b.month));
+    const from = sY !== "Custom" && all.length ? ymBack(all[all.length - 1].month, 11) : "";
+    return all
+      .filter((d) => d.month >= from)
       .slice(-12)
       .map((d) => ({
         ...d,
         posRev: d.posRev || 0,
+        posDealerRev: d.posDealerRev || 0,
         posOtherRev: d.posOtherRev || 0,
         label: d.month.substring(2).replace("-", "/"),
-        total: d.slRev + d.spRev + (d.posRev || 0) + (d.posOtherRev || 0),
+        total:
+          d.slRev +
+          d.spRev +
+          (d.posRev || 0) +
+          (d.posDealerRev || 0) +
+          (d.posOtherRev || 0),
         /* 自訂區間不是整月才藏淨利線（FY＝整月照畫，2026-11-03 稽核） */
         net:
           sY === "Custom" && !isWholeMonthRange(range)
@@ -3839,6 +4945,17 @@ function OverviewDashboard({
       }));
   }, [slOrders, spOrders, posOrders, sY, range, allMonthly]);
   const showNetLine = trendData.some((d) => d.net !== undefined);
+  const axes = trendAxes(trendData);
+  /* 標題旁的範圍：看舊年份或自訂區間時寫出起訖，免得以為是最近幾個月 */
+  const trendRange = !trendData.length
+    ? ""
+    : sY === "All" || sY === nowYM().y
+    ? `最近 ${trendData.length} 個月`
+    : `${trendData[0].month.replace("-", "/")}–${trendData[
+        trendData.length - 1
+      ].month.replace("-", "/")}`;
+  /* 目前看的月份在圖上標淡灰底（那個月沒資料就不標） */
+  const trendCur = trendData.find((d) => d.month === ym);
 
   /* 兩平台品名格式完全不同（官網商品名 vs 蝦皮 SEO 標題），9 個月一次都沒對上，
      以前用品名合併畫成「a + b = total」的雙色條，每列都有一邊是 0；
@@ -3846,23 +4963,31 @@ function OverviewDashboard({
      （之後有 itemId↔官網品名對照表再恢復合併）（2026-09-23 盤查 C01） */
   const crossProductRank = useMemo(() => {
     const rows = [];
-    (slData?.matrixList || []).forEach((p) => {
+    /* 平均賣不到 10 元的是補單用的 1 元賣場，不是商品（跟門市測試單同一條線）；
+       毛利只在有填成本時給，沒填的排毛利時沉到最後 */
+    const push = (p, sl, name) => {
       const q = p.paidQty || 0;
-      if (q > 0) rows.push({ key: "sl|" + p.key, name: p.name, option: p.option, qty: q, sl: true });
-    });
-    (spData?.uniqueProducts || []).forEach((p) => {
-      const q = p.paidQty || 0;
-      if (q > 0)
-        rows.push({
-          key: "sp|" + p.key,
-          name: String(p.name || "").replace(/^【天下第一好茶】\s*/, ""),
-          option: p.option,
-          qty: q,
-          sl: false,
-        });
-    });
-    return rows.sort((a, b) => b.qty - a.qty).slice(0, 8);
-  }, [slData, spData]);
+      if (!(q > 0) || p.totalRevenue / q <= POS_TEST_MAX) return;
+      rows.push({
+        key: (sl ? "sl|" : "sp|") + p.key,
+        name,
+        option: p.option,
+        qty: q,
+        gp:
+          p.missRev === undefined && p.totalCost > 0 ? p.totalRevenue - p.totalCost : null,
+        sl,
+      });
+    };
+    (slData?.matrixList || []).forEach((p) => push(p, true, p.name));
+    (spData?.uniqueProducts || []).forEach((p) =>
+      push(p, false, String(p.name || "").replace(/^【天下第一好茶】\s*/, ""))
+    );
+    return rows
+      .sort((a, b) =>
+        rankBy === "gp" ? (b.gp ?? -Infinity) - (a.gp ?? -Infinity) || b.qty - a.qty : b.qty - a.qty
+      )
+      .slice(0, 8);
+  }, [slData, spData, rankBy]);
 
   if (!hasAny) {
     return (
@@ -3883,7 +5008,7 @@ function OverviewDashboard({
         <BarChart3 size={40} color="var(--s4)" />
         <div style={{ fontSize: 15, fontWeight: 700, color: "var(--t3)" }}>
           {/* 雲端還在下載時不是「沒資料」，不要叫人上傳（2026-11-03 稽核） */}
-          {syncing ? (offline ? "目前離線，連上網路後才載得到資料" : "雲端資料載入中…") : "尚無任何資料"}
+          {syncing ? offline || "雲端資料載入中…" : "尚無任何資料"}
         </div>
         {!syncing && (
           <div style={{ fontSize: 12, color: "var(--t3)" }}>
@@ -3902,6 +5027,9 @@ function OverviewDashboard({
   const overallStatus =
     totalRev === 0
       ? { label: "尚無資料", c: "var(--t3)", bg: "var(--s2)", bd: "var(--s3)" }
+      : missing.length
+      ? /* 有平台還沒匯，淨利率是半套的，不拿去判斷達不達標 */
+        { label: "資料未齊", c: "var(--t3)", bg: "var(--s2)", bd: "var(--s3)" }
       : roundRate(totalNetMargin) >= OVERALL_TARGET
       ? { label: "整體達標", c: "var(--up)", bg: "var(--up-dim)", bd: "var(--up-bdr)" }
       : roundRate(totalNetMargin) >= OVERALL_RED
@@ -3958,6 +5086,30 @@ function OverviewDashboard({
     );
   };
 
+  /* 這個期間沒有營收：說清楚是還沒匯、還是單子都取消了，並給按鈕去最近有資料的月份
+     （只給按鈕、不自動跳月份，老闆 2026-09-03 裁示） */
+  const lastYm = Object.keys(allMonthly || {})
+    .filter((k) => allMonthly[k].rev > 0)
+    .sort()
+    .pop();
+  const emptyMsg = () => {
+    if (syncing) return offline || "雲端資料載入中…";
+    const name =
+      ym && sY === nowYM().y
+        ? `${Number(sM)} 月`
+        : periodLabel + (periodLabel.endsWith("年") ? "" : " ");
+    const only =
+      ym &&
+      [slOrders, spOrders, posOrders].some((src) =>
+        Object.values(src || {}).some((o) => String(o.date || "").startsWith(ym))
+      );
+    return only
+      ? `${name}只有取消或退款的訂單，沒有營收可以算`
+      : missing.length
+      ? `${name}還沒匯入報表`
+      : `${name}沒有資料`;
+  };
+
   return (
     <div className="ov-root" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {totalRev === 0 && (
@@ -3969,6 +5121,7 @@ function OverviewDashboard({
             borderRadius: 14,
             padding: "14px 20px",
             display: "flex",
+            flexWrap: "wrap",
             alignItems: "center",
             gap: 10,
           }}
@@ -3982,12 +5135,15 @@ function OverviewDashboard({
               lineHeight: 1.6,
             }}
           >
-            此期間三個平台都沒有有效訂單，下方數字全為
-            0——請先確認期間選擇是否正確、該期間報表是否已匯入。
+            {emptyMsg()}
           </div>
+          {!syncing && lastYm && lastYm !== ym && (
+            <Btn onClick={() => onPickMonth(lastYm)}>看 {lastYm.replace("-", "/")} →</Btn>
+          )}
         </div>
       )}
-      {/* ── 老闆月報 Hero ── */}
+      {/* ── 老闆月報 Hero ── 沒有營收時整塊不畫，免得滿版的 $0 和 — */}
+      {totalRev > 0 && (
       <div
         className="f1"
         style={{
@@ -4040,6 +5196,7 @@ function OverviewDashboard({
             </div>
             <span style={{ fontSize: 12, color: "var(--t3)", fontWeight: 600 }}>
               {periodLabel} 跨平台合計
+              {missing.length > 0 && `（還沒匯：${missing.map((p) => p.name).join("、")}）`}
             </span>
           </div>
 
@@ -4084,7 +5241,16 @@ function OverviewDashboard({
                 <b>{fmt$(totalRev)}</b>
               </div>
               <div className="hx-t" style={{ fontSize: 12, color: "var(--t3)", marginTop: 8 }}>
-                <span className="m-hide">合計營收 {fmt$(totalRev)}</span>
+                {/* 營收是第二重要的數字，字放大、用深色（字級在 CSS 的 .ov-rev） */}
+                <span className="m-hide">
+                  合計營收{" "}
+                  <b
+                    className="ov-rev"
+                    style={{ fontSize: 16, fontFamily: mono, color: "var(--t1)" }}
+                  >
+                    {fmt$(totalRev)}
+                  </b>
+                </span>
                 {posS && posS.noCostCount > 0
                   ? `（門市 ${posS.noCostCount} 筆算不出成本，計營收不計淨利）`
                   : ""}
@@ -4109,7 +5275,8 @@ function OverviewDashboard({
                   {"）"}
                   <span style={{ marginLeft: 8 }}>
                     官網 {slD?.rev > 0 ? fmtP(slInvRate) : "—"}・蝦皮{" "}
-                    {spS?.tG > 0 ? "100.00%" : "—"}・門市{" "}
+                    {/* 這個比率是六個通路合起來的，不是「門市（現場零售）」那張卡 */}
+                    {spS?.tG > 0 ? "100.00%" : "—"}・門市六通路{" "}
                     {posS?.rev > 0 ? fmtP(posInvRate) : "—"}
                   </span>
                 </div>
@@ -4120,6 +5287,8 @@ function OverviewDashboard({
                 sY={sY}
                 sM={sM}
                 partialDay={curLastDay}
+                /* 蝦皮這個月還沒匯時，下面那行已經會說 */
+                noNote={isMissing("sp")}
               />
               {posCompareNote && (
                 <div className="ov-cmpn" style={{ fontSize: 10, color: "var(--wn)", marginTop: 4 }}>
@@ -4136,7 +5305,7 @@ function OverviewDashboard({
                   marginBottom: 6,
                 }}
               >
-                綜合淨利率（目標 12%）
+                綜合淨利率
               </div>
               <div
                 className="hero-pct-md"
@@ -4144,8 +5313,9 @@ function OverviewDashboard({
                   fontWeight: 700,
                   fontFamily: mono,
                   lineHeight: 1,
-                  color:
-                    roundRate(totalNetMargin) >= OVERALL_TARGET
+                  color: missing.length
+                    ? "var(--t1)"
+                    : roundRate(totalNetMargin) >= OVERALL_TARGET
                       ? "var(--up)"
                       : roundRate(totalNetMargin) >= OVERALL_RED
                       ? "var(--wn)"
@@ -4153,6 +5323,27 @@ function OverviewDashboard({
                 }}
               >
                 {fmtP(totalNetMargin)}
+              </div>
+              {/* 目標寫在數字下面，跟右邊的營業費率一樣是三行，兩個大數字才會對齊 */}
+              <div
+                style={{
+                  fontSize: 10,
+                  fontWeight: 600,
+                  marginTop: 6,
+                  color: missing.length ? "var(--t3)" : overallStatus.c,
+                }}
+              >
+                {missing.length
+                  ? "資料到齊再跟目標 12% 比"
+                  : roundRate(totalNetMargin) >= OVERALL_TARGET
+                  ? `高於目標 12% +${(
+                      (roundRate(totalNetMargin) - OVERALL_TARGET) *
+                      100
+                    ).toFixed(2)}%`
+                  : `距目標 12% 差 ${(
+                      (OVERALL_TARGET - roundRate(totalNetMargin)) *
+                      100
+                    ).toFixed(2)}%`}
               </div>
             </div>
             <div className="ov-k ov-k2">
@@ -4456,6 +5647,7 @@ function OverviewDashboard({
                 /* 本期 0 筆＝沒資料，淨利率顯示「—」不上紅字（F35，跟下方六通路表同一個判準） */
                 empty: !slD || slD.valid === 0,
                 id: "shopline",
+                k: "sl",
               },
               {
                 label: "蝦皮",
@@ -4469,6 +5661,7 @@ function OverviewDashboard({
                 aov: spS?.avgAOV || 0,
                 empty: !spS || spS.validN === 0,
                 id: "shopee",
+                k: "sp",
               },
               {
                 label: "門市（現場零售）",
@@ -4490,8 +5683,16 @@ function OverviewDashboard({
                     : null,
                 empty: !posRetail || !(posRetail.coveredRev > 0),
                 id: "pos",
+                k: "pos",
+                /* 這張只算現場零售，直接到門市頁的通路表，不是整個門市的頁首 */
+                to: "channels",
               },
-            ].map((p, i) => (
+            ].map((p, i) => {
+              /* 這個平台本期一筆單都沒有：數字寫「—」，不要寫成 $0、0.00% */
+              const none = p.orders === 0;
+              const prev = prevRate(p.k);
+              const diff = prev === null || p.empty ? null : roundRate(p.margin) - prev.r;
+              return (
               <React.Fragment key={p.id}>
                 {i > 0 && <div className="gcmp-div" />}
                 <div className="gcmp-c">
@@ -4526,7 +5727,7 @@ function OverviewDashboard({
                     </div>
                     <button
                       className="go-btn"
-                      onClick={() => onNavigate(p.id)}
+                      onClick={() => onNavigate(p.id, p.to)}
                       style={{
                         fontSize: 10,
                         fontWeight: 700,
@@ -4552,7 +5753,7 @@ function OverviewDashboard({
                     {[
                       {
                         l: "淨利",
-                        v: fmt$(p.net),
+                        v: none && p.net === 0 ? "—" : fmt$(p.net),
                         /* 金額：賺＝一般字、虧＝紅（跟上方「合計淨利」同一套）；
                            達不達標看旁邊的淨利率 */
                         c: p.net >= 0 ? undefined : "var(--dn)",
@@ -4570,23 +5771,50 @@ function OverviewDashboard({
                           : p.margin > 0
                           ? "var(--wn)"
                           : "var(--dn)",
-                        sub: p.empty
+                        sub: none
+                          ? isMissing(p.k)
+                            ? "還沒匯入"
+                            : "沒有資料"
+                          : p.empty
                           ? undefined
                           : roundRate(p.margin) >= p.target
                             ? `高於目標 +${(
                                 (roundRate(p.margin) - p.target) *
                                 100
                               ).toFixed(2)}%`
-                            : `差 ${(
+                            : `距目標差 ${(
                                 (p.target - roundRate(p.margin)) *
                                 100
                               ).toFixed(2)}%`,
                       },
-                      { l: "營收", v: fmt$(p.rev), sub: p.note || undefined },
-                      { l: "有效訂單", v: `${p.orders} 筆` },
-                      {
-                        l: "營業費率（快照加權）",
-                        v: fmtP(p.opexRate),
+                      { l: "營收", v: none ? "—" : fmt$(p.rev), sub: p.note || undefined },
+                      { l: "訂單數", v: none ? "—" : `${p.orders} 筆` },
+                      /* 單一月份：三個平台的營業費率都一樣（上面主卡已經有），
+                         這格改放跟上月比；整年、歷年、自訂區間照舊放營業費率 */
+                      showPrev
+                        ? {
+                            l: "淨利率比上月",
+                            v:
+                              diff === null
+                                ? "—"
+                                : `${diff > 0 ? "+" : ""}${(diff * 100).toFixed(2)}%`,
+                            c:
+                              diff === null || diff === 0
+                                ? "var(--t2)"
+                                : diff > 0
+                                ? "var(--up)"
+                                : "var(--dn)",
+                            sub:
+                              prev === null
+                                ? "上月沒有資料"
+                                : `${Number(ymBack(ym, 1).slice(5))} 月${
+                                    prev.cut ? "同期" : ""
+                                  } ${fmtP(prev.r)}${prev.noComm ? "（未扣分潤）" : ""}`,
+                            subC: "var(--t3)",
+                          }
+                        : {
+                        l: "營業費率",
+                        v: none ? "—" : fmtP(p.opexRate),
                         /* 門檻與總覽同一組：30 目標／33 可接受帶／35 活動月上限 */
                         c:
                           p.rev === 0
@@ -4597,7 +5825,7 @@ function OverviewDashboard({
                             ? "var(--wn)"
                             : "var(--dn)",
                       },
-                      { l: "客單價 AOV", v: fmt$(p.aov) },
+                      { l: "客單價", v: none ? "—" : fmt$(p.aov) },
                     ].map((k, j) => (
                       <div
                         key={j}
@@ -4631,7 +5859,7 @@ function OverviewDashboard({
                           <div
                             style={{
                               fontSize: 10,
-                              color: k.c || "var(--t3)",
+                              color: k.subC || k.c || "var(--t3)",
                               marginTop: 2,
                               fontWeight: 600,
                             }}
@@ -4644,7 +5872,8 @@ function OverviewDashboard({
                   </div>
                 </div>
               </React.Fragment>
-            ))}
+              );
+            })}
           </div>
           {/* 門市其他五通路：各自一項（電話／Omnichat／經銷／合作／企業），沒單也列 */}
           {posS && (
@@ -4709,7 +5938,7 @@ function OverviewDashboard({
                           {c.label}
                         </span>
                         <span style={{ fontSize: 10, color: "var(--t3)", fontFamily: mono }}>
-                          {empty ? "無單" : `${c.orders} 筆`}
+                          {empty ? (isMissing("pos") ? "還沒匯入" : "無單") : `${c.orders} 筆`}
                         </span>
                       </div>
                       <div
@@ -4743,9 +5972,10 @@ function OverviewDashboard({
           )}
         </div>
       </div>
+      )}
 
       {/* ── 門市六通路一覽（老闆 2026-08-18：總覽要一眼看到六個通路；沒單的也列 0） ── */}
-      {posS && (
+      {totalRev > 0 && posS && (
         <div
           className="f2"
           style={{
@@ -4786,8 +6016,11 @@ function OverviewDashboard({
               </span>
             </div>
             <span style={{ fontSize: 11, color: "var(--t3)" }}>
-              合計 {fmt$(posS.rev)} ｜ {posS.orders} 筆 ｜ 淨利率{" "}
-              {posS.coveredRev > 0 ? fmtP(posS.netMargin) : "—"}
+              {isMissing("pos")
+                ? "還沒匯入報表"
+                : `合計 ${fmt$(posS.rev)} ｜ ${posS.orders} 筆 ｜ 淨利率 ${
+                    posS.coveredRev > 0 ? fmtP(posS.netMargin) : "—"
+                  }`}
               {posS.noCostCount > 0
                 ? `（${posS.noCostCount} 筆算不出成本未計淨利）`
                 : ""}
@@ -4811,7 +6044,7 @@ function OverviewDashboard({
             </button>
           </div>
           <div style={{ overflowX: "auto" }}>
-            {/* tb-ov：手機隱藏客單／開票兩欄 */}
+            {/* tb-ov：窄的時候收幾欄（CSS 用第幾欄認，加欄或換順序要一起改） */}
             <table
               className="tb-ov"
               style={{ width: "100%", borderCollapse: "collapse", minWidth: 640 }}
@@ -4821,12 +6054,13 @@ function OverviewDashboard({
                   {[
                     ["通路", "left"],
                     ["營收", "right"],
+                    ["淨利", "right"],
                     /* 佔比改用全公司當分母（老闆 2026-09-03：「佔門市」怪怪的）——
                        六通路只是都走 POS 記帳，不是一個事業體；Omnichat 佔門市 45%
                        這種數字會誤導。總覽本來就把它們當各自獨立的通路看 */
                     ["佔全公司", "right"],
-                    ["筆數", "right"],
-                    ["客單", "right"],
+                    ["訂單數", "right"],
+                    ["客單價", "right"],
                     ["毛利率", "right"],
                     ["淨利率", "right"],
                     ["開票", "right"],
@@ -4921,14 +6155,28 @@ function OverviewDashboard({
                                 posChMax > 0 ? (c.rev / posChMax) * 100 : 0
                               }%`,
                               height: "100%",
-                              background: posC,
-                              opacity: 0.85,
+                              /* 跟圓餅、圖例、通路卡同一張色表 */
+                              background: chColor(c),
                             }}
                           />
                         </div>
                       </td>
                       <td style={{ ...cellR, fontWeight: empty ? 400 : 700 }}>
                         {empty ? "—" : fmt$(c.rev)}
+                      </td>
+                      {/* 只看淨利率不知道實際賺多少：經銷率低但量大，金額反而最多 */}
+                      <td
+                        style={
+                          c.coveredRev > 0
+                            ? {
+                                ...cellR,
+                                fontWeight: 700,
+                                color: c.coveredNet < 0 ? "var(--dn)" : "var(--t2)",
+                              }
+                            : { ...cellR, color: "var(--t4)" }
+                        }
+                      >
+                        {c.coveredRev > 0 ? fmt$(c.coveredNet) : "—"}
                       </td>
                       <td style={cellR}>{empty ? "—" : fmtP(share)}</td>
                       <td style={empty ? { ...cellR, color: "var(--t3)" } : cellR}>
@@ -4967,12 +6215,12 @@ function OverviewDashboard({
                     </tr>
                     {tapCh && openCh === c.key && (
                       <RowMore
-                        span={8}
+                        span={9}
                         items={[
                           ["淨利", c.coveredRev > 0 ? fmt$(c.coveredNet) : "—"],
                           ["毛利率", gm === null ? "—" : fmtP(gm)],
-                          ["筆數", `${c.orders} 筆`],
-                          ["客單", empty ? "—" : fmt$(c.rev / c.orders)],
+                          ["訂單數", `${c.orders} 筆`],
+                          ["客單價", empty ? "—" : fmt$(c.rev / c.orders)],
                           ["佔全公司", empty ? "—" : fmtP(share)],
                           [
                             "開票",
@@ -4991,7 +6239,7 @@ function OverviewDashboard({
       )}
 
       {/* ── 異常警示 ── */}
-      {alerts.length > 0 && (
+      {totalRev > 0 && alerts.length > 0 && (
         <div
           className="f2 ov-alert"
           style={{
@@ -5024,9 +6272,17 @@ function OverviewDashboard({
                   : a.level === "warn"
                   ? "var(--wn)"
                   : "var(--blue)";
+              /* 有對應清單的整條可以點（以前看到「有虧損單」還要自己翻頁去找） */
+              const Row = a.go ? "button" : "div";
               return (
-                <div
+                <Row
                   key={i}
+                  {...(a.go
+                    ? {
+                        type: "button",
+                        onClick: () => onNavigate(a.go.id, a.go.to, { q: a.go.q || "" }),
+                      }
+                    : {})}
                   style={{
                     display: "flex",
                     alignItems: "flex-start",
@@ -5036,6 +6292,7 @@ function OverviewDashboard({
                     border: `1px solid var(--s3)`,
                     borderRadius: 10,
                     borderLeft: `3px solid ${col}`,
+                    ...(a.go ? { width: "100%", textAlign: "left", cursor: "pointer" } : {}),
                   }}
                 >
                   <div
@@ -5060,11 +6317,36 @@ function OverviewDashboard({
                       color: "var(--t2)",
                       fontWeight: 500,
                       lineHeight: 1.5,
+                      flex: 1,
+                      minWidth: 0,
                     }}
                   >
-                    {a.msg}
+                    {/* 短括號（金額）整段一起換行，不從中間拆開 */}
+                    {a.msg.split(/(（[^（）]{1,16}）)/).map((s, j) =>
+                      j % 2 ? (
+                        <span key={j} style={{ whiteSpace: "nowrap" }}>
+                          {s}
+                        </span>
+                      ) : (
+                        s
+                      )
+                    )}
                   </div>
-                </div>
+                  {a.go && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        color: "var(--t3)",
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {narrow ? "→" : "看明細 →"}
+                    </span>
+                  )}
+                </Row>
               );
             })}
           </div>
@@ -5080,6 +6362,8 @@ function OverviewDashboard({
             border: "1px solid var(--s3)",
             borderRadius: 16,
             padding: 24,
+            display: "flex",
+            flexDirection: "column",
           }}
         >
           <div
@@ -5089,11 +6373,17 @@ function OverviewDashboard({
               color: "var(--t2)",
               marginBottom: 4,
               display: "flex",
+              flexWrap: "wrap",
               alignItems: "center",
               gap: 6,
             }}
           >
             <TrendingUp size={14} color="var(--t3)" /> 月度營收與淨利趨勢
+            {/* 手機點柱子是看提示框，不換月份 */}
+            <span style={{ fontSize: 11, fontWeight: 500, color: "var(--t3)" }}>
+              {trendRange}
+              {narrow ? "" : "・點柱子換月份"}
+            </span>
           </div>
           <div
             className="trend-legend"
@@ -5102,7 +6392,8 @@ function OverviewDashboard({
               color: "var(--t3)",
               marginBottom: 16,
               display: "flex",
-              gap: 16,
+              flexWrap: "wrap",
+              gap: "4px 16px",
             }}
           >
             <span
@@ -5156,6 +6447,20 @@ function OverviewDashboard({
                   width: 8,
                   height: 3,
                   borderRadius: 2,
+                  background: posChColor.dealer,
+                }}
+              />
+              經銷·老客價
+            </span>
+            <span
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <span
+                style={{
+                  display: "inline-block",
+                  width: 8,
+                  height: 3,
+                  borderRadius: 2,
                   background: posC,
                   opacity: 0.45,
                 }}
@@ -5176,174 +6481,193 @@ function OverviewDashboard({
                     width: 8,
                     height: 3,
                     borderRadius: 2,
-                    background: goldC,
+                    background: "var(--t1)",
                   }}
                 />
-                淨利
+                淨利（看右邊刻度）
               </span>
             )}
           </div>
-          <ResponsiveContainer width="100%" height={narrow ? 230 : mid ? 236 : 300}>
-            <ComposedChart
-              data={trendData}
-              margin={{ top: 4, right: 16, left: -8, bottom: 4 }}
-            >
-              <CartesianGrid
-                strokeDasharray="3 3"
-                stroke={gridC}
-                vertical={false}
-              />
-              <XAxis
-                dataKey="label"
-                /* 直立螢幕 12 個月以內逐月都印；不寫的話，視窗從主螢幕拖到直立螢幕會漏印幾個月 */
-                interval={mid && trendData.length <= 12 ? 0 : "preserveEnd"}
-                tick={{
-                  fontSize: mid ? 13 : 14,
-                  fill: "var(--t3)",
-                  fontFamily: mono,
-                  fontWeight: 600,
-                }}
-                axisLine={{ stroke: gridC }}
-                tickLine={false}
-                dy={4}
-              />
-              <YAxis
-                tick={{ fontSize: mid ? 13 : 14, fill: "var(--t3)", fontFamily: mono }}
-                axisLine={false}
-                tickLine={false}
-                /* 單位用「萬」：以前是 3200k，要自己換算才知道是 320 萬（2026-11-12 掃描） */
-                tickFormatter={(v) =>
-                  Math.abs(v) >= 10000 ? `${Math.round(v / 10000)}萬` : `${Math.round(v)}`
+          {/* 跟「需要注意」並排時，圖跟著那張卡一起長高，下面不留空 */}
+          <div style={{ flex: "1 1 auto", height: narrow ? 230 : mid ? 236 : 300 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart
+                data={trendData}
+                margin={{ top: 10, right: showNetLine ? 0 : 16, left: -8, bottom: 4 }}
+                /* 電腦上點柱子就換到那個月（手機點一下是看提示框） */
+                onClick={
+                  narrow
+                    ? undefined
+                    : (st) => {
+                        const d = trendData[st?.activeTooltipIndex];
+                        if (d && d.month !== ym) onPickMonth(d.month);
+                      }
                 }
-              />
-              <RTooltip
-                content={({ active, payload, label }) => {
-                  if (!active || !payload?.length) return null;
-                  const bars = payload.filter((e) => e.dataKey !== "net");
-                  const netE = payload.find((e) => e.dataKey === "net");
-                  const total = bars.reduce((s, e) => s + (e.value || 0), 0);
-                  return (
-                    <div
-                      style={{
-                        background: "var(--s1)",
-                        border: "1px solid var(--s3)",
-                        borderRadius: 10,
-                        padding: "10px 14px",
-                        boxShadow: "0 4px 20px rgba(0,0,0,0.12)",
-                        minWidth: 180,
-                      }}
-                    >
+                style={narrow ? undefined : { cursor: "pointer" }}
+              >
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={gridC}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="label"
+                  /* 直立螢幕 12 個月以內逐月都印；不寫的話，視窗從主螢幕拖到直立螢幕會漏印幾個月 */
+                  interval={mid && trendData.length <= 12 ? 0 : "preserveEnd"}
+                  /* 手機的圖窄（左右都有刻度），「26/01」會黏在一起，只寫月份 */
+                  tickFormatter={(v) => (narrow ? `${Number(String(v).slice(-2))}月` : v)}
+                  tick={{
+                    fontSize: mid ? 13 : 14,
+                    fill: "var(--t3)",
+                    fontFamily: mono,
+                    fontWeight: 600,
+                  }}
+                  axisLine={{ stroke: gridC }}
+                  tickLine={false}
+                  dy={4}
+                />
+                <YAxis
+                  tick={{ fontSize: mid ? 13 : 14, fill: "var(--t3)", fontFamily: mono }}
+                  axisLine={false}
+                  tickLine={false}
+                  domain={[axes.rev[0], axes.rev[axes.rev.length - 1]]}
+                  ticks={axes.rev}
+                  interval={0}
+                  /* 單位用「萬」：以前是 3200k，要自己換算才知道是 320 萬（2026-11-12 掃描）；
+                     0 以下是留給虧損月的淨利線，營收這邊不印字 */
+                  tickFormatter={(v) => (v < 0 ? "" : fmtWan(v))}
+                />
+                {/* 淨利另用右邊的刻度：跟營收同一條軸時貼在最底下，高低看不出來 */}
+                {showNetLine && (
+                  <YAxis
+                    yAxisId="net"
+                    orientation="right"
+                    width={mid || narrow ? 46 : 52}
+                    tick={{ fontSize: mid ? 13 : 14, fill: "var(--t3)", fontFamily: mono }}
+                    axisLine={false}
+                    tickLine={false}
+                    domain={[axes.net[0], axes.net[axes.net.length - 1]]}
+                    ticks={axes.net}
+                    interval={0}
+                    tickFormatter={fmtWan}
+                  />
+                )}
+                {trendCur && (
+                  <ReferenceArea
+                    x1={trendCur.label}
+                    x2={trendCur.label}
+                    fill="var(--t3)"
+                    fillOpacity={0.12}
+                    strokeOpacity={0}
+                  />
+                )}
+                <RTooltip
+                  /* 柱子最寬 32，提示框離中線 24 才不會壓到正在看的那根 */
+                  offset={24}
+                  content={({ active, payload, label }) => {
+                    if (!active || !payload?.length) return null;
+                    /* 那個月沒有的通路（門市 7 月以前）不列「0.0% $0」 */
+                    const bars = payload.filter((e) => e.dataKey !== "net" && e.value);
+                    const netE = payload.find((e) => e.dataKey === "net");
+                    const total = bars.reduce((s, e) => s + (e.value || 0), 0);
+                    return (
                       <div
+                        className="tt-box"
                         style={{
-                          fontSize: 10,
-                          fontWeight: 700,
-                          color: "var(--t3)",
-                          marginBottom: 8,
-                          fontFamily: mono,
+                          background: "var(--s1)",
+                          border: "1px solid var(--s3)",
+                          borderRadius: 10,
+                          padding: "10px 14px",
+                          boxShadow: "0 4px 20px rgba(0,0,0,0.12)",
+                          minWidth: 180,
                         }}
                       >
-                        {label}
-                      </div>
-                      {bars.map((e, i) => {
-                        /* 手機提示框窄，百分比那格收起來（m-hide），只留名稱與金額 */
-                        const pct =
-                          total > 0
-                            ? (((e.value || 0) / total) * 100).toFixed(1)
-                            : "0.0";
-                        return (
-                          <div
-                            key={i}
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 8,
-                              padding: "3px 0",
-                            }}
-                          >
-                            <div
-                              style={{
-                                width: 8,
-                                height: 8,
-                                borderRadius: 2,
-                                background: e.color,
-                                flexShrink: 0,
-                              }}
-                            />
-                            <span
-                              style={{
-                                fontSize: 11,
-                                color: "var(--t2)",
-                                fontWeight: 600,
-                                minWidth: 52,
-                              }}
-                            >
-                              {e.name}
-                            </span>
-                            <span
-                              className="m-hide tt-pct"
-                              style={{
-                                fontSize: 10,
-                                fontWeight: 700,
-                                color: e.color,
-                                fontFamily: mono,
-                                background: "var(--s3)",
-                                padding: "1px 6px",
-                                borderRadius: 4,
-                                width: 46, /* 電腦版字大，寬度由 .tt-pct 接手 */
-                                textAlign: "center",
-                              }}
-                            >
-                              {pct}%
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 12,
-                                fontWeight: 800,
-                                color: "var(--t1)",
-                                fontFamily: mono,
-                                textAlign: "right",
-                                flex: 1,
-                              }}
-                            >
-                              {fmt$(e.value)}
-                            </span>
-                          </div>
-                        );
-                      })}
-                      <div
-                        style={{
-                          borderTop: "1px solid var(--s3)",
-                          marginTop: 8,
-                          paddingTop: 6,
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: 10,
-                            color: "var(--t3)",
-                            fontWeight: 600,
-                          }}
-                        >
-                          合計營收
-                        </span>
-                        <span
-                          style={{
-                            fontSize: 13,
-                            fontWeight: 800,
-                            fontFamily: mono,
-                            color: "var(--t1)",
-                          }}
-                        >
-                          {fmt$(total)}
-                        </span>
-                      </div>
-                      {netE && netE.value !== undefined && (
                         <div
                           style={{
-                            marginTop: 4,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            color: "var(--t3)",
+                            marginBottom: 8,
+                            fontFamily: mono,
+                          }}
+                        >
+                          {label}
+                        </div>
+                        {bars.map((e, i) => {
+                          /* 手機提示框窄，百分比那格收起來（m-hide），只留名稱與金額 */
+                          const pct =
+                            total > 0
+                              ? (((e.value || 0) / total) * 100).toFixed(1)
+                              : "0.0";
+                          return (
+                            <div
+                              key={i}
+                              className="tt-row"
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "3px 0",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 2,
+                                  /* 跟柱子同一個濃淡，紫色兩段才分得出來 */
+                                  background: e.color,
+                                  opacity: e.opacity ?? 1,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--t2)",
+                                  fontWeight: 600,
+                                  minWidth: 52,
+                                }}
+                              >
+                                {/* 提示框窄：寫短一點才不會壓到柱子 */}
+                                {e.name === "門市（現場零售）" ? "現場零售" : e.name}
+                              </span>
+                              <span
+                                className="m-hide tt-pct"
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "var(--t2)",
+                                  fontFamily: mono,
+                                  background: "var(--s3)",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                  width: 46, /* 電腦版字大，寬度由 .tt-pct 接手 */
+                                  textAlign: "center",
+                                }}
+                              >
+                                {pct}%
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 800,
+                                  color: "var(--t1)",
+                                  fontFamily: mono,
+                                  textAlign: "right",
+                                  flex: 1,
+                                }}
+                              >
+                                {fmt$(e.value)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--s3)",
+                            marginTop: 8,
+                            paddingTop: 6,
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "center",
@@ -5352,78 +6676,163 @@ function OverviewDashboard({
                           <span
                             style={{
                               fontSize: 10,
-                              color: goldTextC,
-                              fontWeight: 700,
+                              color: "var(--t3)",
+                              fontWeight: 600,
                             }}
                           >
-                            淨利
+                            合計營收
                           </span>
                           <span
                             style={{
-                              fontSize: 12,
+                              fontSize: 13,
                               fontWeight: 800,
                               fontFamily: mono,
-                              color: netE.value >= 0 ? goldTextC : "var(--dn)",
+                              color: "var(--t1)",
                             }}
                           >
-                            {fmt$(netE.value)}
+                            {fmt$(total)}
                           </span>
                         </div>
-                      )}
-                    </div>
-                  );
-                }}
-              />
-              <Bar
-                dataKey="slRev"
-                name="官網"
-                fill={greenC}
-                opacity={0.85}
-                radius={[0, 0, 0, 0]}
-                maxBarSize={32}
-                stackId="a"
-              />
-              <Bar
-                dataKey="spRev"
-                name="蝦皮"
-                fill={spC}
-                opacity={0.85}
-                radius={[0, 0, 0, 0]}
-                maxBarSize={32}
-                stackId="a"
-              />
-              <Bar
-                dataKey="posRev"
-                name="門市（現場零售）"
-                fill={posC}
-                opacity={0.9}
-                radius={[0, 0, 0, 0]}
-                maxBarSize={32}
-                stackId="a"
-              />
-              <Bar
-                dataKey="posOtherRev"
-                name="門市其他通路"
-                fill={posC}
-                opacity={0.45}
-                radius={[3, 3, 0, 0]}
-                maxBarSize={32}
-                stackId="a"
-              />
-              {showNetLine && (
-                <Line
-                  type="monotone"
-                  dataKey="net"
-                  name="淨利"
-                  stroke={goldC}
-                  strokeWidth={2}
-                  dot={{ r: 2, fill: goldC, strokeWidth: 0 }}
-                  activeDot={{ r: 4 }}
-                  connectNulls
+                        {netE && netE.value !== undefined && (
+                          <div
+                            style={{
+                              marginTop: 4,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: 10,
+                                color: "var(--t3)",
+                                fontWeight: 600,
+                              }}
+                            >
+                              淨利
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 800,
+                                fontFamily: mono,
+                                color: netE.value >= 0 ? "var(--t1)" : "var(--dn)",
+                              }}
+                            >
+                              {fmt$(netE.value)}
+                            </span>
+                          </div>
+                        )}
+                        {netE && netE.value !== undefined && total > 0 && (
+                          <div
+                            style={{
+                              marginTop: 4,
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                            }}
+                          >
+                            <span style={{ fontSize: 10, color: "var(--t3)", fontWeight: 600 }}>
+                              淨利率
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 800,
+                                fontFamily: mono,
+                                color: netE.value >= 0 ? "var(--t1)" : "var(--dn)",
+                              }}
+                            >
+                              {fmtP(netE.value / total)}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }}
                 />
-              )}
-            </ComposedChart>
-          </ResponsiveContainer>
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="slRev"
+                  name="官網"
+                  fill={greenC}
+                  opacity={0.85}
+                  radius={[0, 0, 0, 0]}
+                  maxBarSize={32}
+                  stackId="a"
+                />
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="spRev"
+                  name="蝦皮"
+                  fill={spC}
+                  opacity={0.85}
+                  radius={[0, 0, 0, 0]}
+                  maxBarSize={32}
+                  stackId="a"
+                />
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="posRev"
+                  name="門市（現場零售）"
+                  fill={posC}
+                  opacity={0.9}
+                  radius={[0, 0, 0, 0]}
+                  maxBarSize={32}
+                  stackId="a"
+                />
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="posDealerRev"
+                  name="經銷·老客價"
+                  fill={posChColor.dealer}
+                  opacity={0.9}
+                  radius={[0, 0, 0, 0]}
+                  maxBarSize={32}
+                  stackId="a"
+                />
+                <Bar
+                  isAnimationActive={false}
+                  dataKey="posOtherRev"
+                  name="門市其他通路"
+                  fill={posC}
+                  opacity={0.45}
+                  radius={[3, 3, 0, 0]}
+                  maxBarSize={32}
+                  stackId="a"
+                />
+                {/* 淨利線改深灰（金色讓給經銷），底下墊一條卡片底色的粗線，壓在柱子上也看得清楚 */}
+                {showNetLine && (
+                  <Line
+                    yAxisId="net"
+                    type="monotone"
+                    dataKey="net"
+                    stroke="var(--s1)"
+                    strokeWidth={6}
+                    dot={false}
+                    activeDot={false}
+                    tooltipType="none"
+                    isAnimationActive={false}
+                    connectNulls
+                  />
+                )}
+                {showNetLine && (
+                  <Line
+                    yAxisId="net"
+                    type="monotone"
+                    dataKey="net"
+                    name="淨利"
+                    stroke="var(--t1)"
+                    strokeWidth={2}
+                    dot={{ r: 3, fill: "var(--t1)", strokeWidth: 0 }}
+                    activeDot={{ r: 5 }}
+                    isAnimationActive={false}
+                    connectNulls
+                  />
+                )}
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
         </div>
       )}
 
@@ -5453,12 +6862,38 @@ function OverviewDashboard({
           >
             <Package size={14} color="var(--t3)" /> 官網／蝦皮 熱銷排行
           </div>
-          <div style={{ fontSize: 11, color: "var(--t3)", marginBottom: 16 }}>
-            各自計算（不含門市與滿額贈）
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "6px 10px",
+              marginBottom: 16,
+            }}
+          >
+            <span style={{ fontSize: 11, color: "var(--t3)", flex: "1 1 220px" }}>
+              官網與蝦皮一起排，同一款茶在兩邊各算一列；不含門市與贈品
+            </span>
+            {/* 賣最多件的常是提袋、茶罐這種小東西，換成毛利看哪幾支真的在賺錢 */}
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {[
+                ["qty", "照件數"],
+                ["gp", "照毛利"],
+              ].map(([k, l]) => (
+                <Btn
+                  key={k}
+                  v={rankBy === k ? "primary" : "default"}
+                  aria-pressed={rankBy === k}
+                  onClick={() => setRankBy(k)}
+                >
+                  {l}
+                </Btn>
+              ))}
+            </span>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {crossProductRank.map((p, i) => {
-              const maxTotal = crossProductRank[0].qty || 1;
+              const maxTotal = Number(crossProductRank[0][rankBy]) || 1;
               const barC = p.sl ? greenC : spC;
               return (
                 <div
@@ -5521,24 +6956,38 @@ function OverviewDashboard({
                         borderRadius: 99,
                         background: barC,
                         opacity: p.sl ? 1 : 0.8,
-                        width: `${(p.qty / maxTotal) * 100}%`,
+                        width: `${Math.max(0, (p[rankBy] || 0) / maxTotal) * 100}%`,
                       }}
                     />
                   </div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      fontFamily: mono,
-                      flexShrink: 0,
-                      color: "var(--t2)",
-                      fontWeight: 700,
-                      minWidth: 44,
-                      textAlign: "right",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {p.qty} 件
-                  </div>
+                  {/* 兩格各自固定寬，左邊的長條才能互相比；手機只留正在排的那一格 */}
+                  {[
+                    ["qty", `${p.qty} 件`, 58],
+                    ["gp", p.gp === null ? "成本未填" : `毛利 ${fmt$(p.gp)}`, narrow ? 104 : 120],
+                  ]
+                    .filter(([k]) => !narrow || k === rankBy)
+                    .map(([k, txt, w]) => (
+                      <div
+                        key={k}
+                        style={{
+                          fontSize: 11,
+                          fontFamily: mono,
+                          flexShrink: 0,
+                          color:
+                            k === "gp" && p.gp < 0
+                              ? "var(--dn)"
+                              : k === rankBy
+                              ? "var(--t1)"
+                              : "var(--t3)",
+                          fontWeight: k === rankBy ? 700 : 600,
+                          minWidth: narrow && k === "qty" ? 44 : w,
+                          textAlign: "right",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {txt}
+                      </div>
+                    ))}
                 </div>
               );
             })}
@@ -5557,6 +7006,8 @@ function MonthlyExpensePanel({
   color = "var(--purple)",
   values,
   onUpdate,
+  onBad,
+  onCleared,
   selYear,
   selMonth,
   range,
@@ -5577,10 +7028,30 @@ function MonthlyExpensePanel({
     /* 輸入中不被遠端同步覆蓋草稿（與 CostInput/FpInput 同一套防呆） */
     if (!focused) setLocal(String(values[key] ?? ""));
   }, [key, values, focused]);
-  const handleBlur = () => {
+  const escRef = useRef(false);
+  /* 點進來那一刻是哪個月、框裡是什麼：匯入完會自動換月份，數字要存回原本那個月 */
+  const startRef = useRef(null);
+  const handleBlur = (e) => {
     setFocused(false);
-    const n = parseFloat(local);
-    onUpdate(key, isNaN(n) ? "" : n);
+    const at = startRef.current?.key ?? key;
+    const cur = values[at] ?? "";
+    const back = () => setLocal(String(values[key] ?? ""));
+    if (escRef.current) {
+      escRef.current = false;
+      return back();
+    }
+    if (startRef.current && local === startRef.current.text) return back();
+    /* 負數會讓淨利變多而且看不出來，退回原值；沒改就不送；清空＝刪掉這個月的分潤 */
+    const t = String(local).trim();
+    const n = t === "" ? "" : Number(t);
+    if (e?.target?.validity?.badInput) return back();
+    if (t !== "" && !(n >= 0)) {
+      onBad?.();
+      return back();
+    }
+    if (String(n) === String(cur)) return back();
+    if (onUpdate(at, n) === false) return back();
+    if (n === "") onCleared?.(at, cur);
   };
   const hasVal =
     values[key] !== undefined && values[key] !== "" && Number(values[key]) > 0;
@@ -5640,8 +7111,10 @@ function MonthlyExpensePanel({
         {!isAggregated && hasVal && (
           <button
             onClick={() => {
+              const old = values[key];
+              if (onUpdate(key, "") === false) return;
               setLocal("");
-              onUpdate(key, "");
+              onCleared?.(key, old);
             }}
             aria-label={`清除此期間${title}`}
             style={{
@@ -5712,8 +7185,17 @@ function MonthlyExpensePanel({
             onChange={(e) => setLocal(e.target.value)}
             /* 滾輪不改數字（同 CostInput） */
             onWheel={(e) => e.currentTarget.blur()}
-            onFocus={() => setFocused(true)}
+            onFocus={() => {
+              setFocused(true);
+              startRef.current = { key, text: local };
+            }}
             onBlur={handleBlur}
+            /* Enter 就存、Esc 還原（以前按 Enter 沒反應，直接關分頁就不見） */
+            onKeyDown={(e) => {
+              if (e.key === "Escape") escRef.current = true;
+              if (e.key === "Enter") e.preventDefault();
+              if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
+            }}
             style={{
               ...inp,
               width: "100%",
@@ -5788,18 +7270,34 @@ const slOrderFin = (order, fp, costsMap) => {
     }
   }
   let oc = 0;
+  /* 有品項沒填成本：只給訂單表標「未填」用，金額照舊算（跟門市的 missCost 同一個判法） */
+  let missCost = false;
   (order.items || []).forEach((item) => {
-    const cv =
+    const has =
       Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
-      item.snapshotCost !== null
-        ? Number(item.snapshotCost) || 0
-        : Number(costsMap[item.key]) || 0;
+      item.snapshotCost !== null;
+    const cv = has
+      ? Number(item.snapshotCost) || 0
+      : Number(costsMap[item.key]) || 0;
+    if (!has && !(cv > 0)) missCost = true;
     oc += cv * item.qty;
   });
   const cm = order.revenue - oc - pf - sc2;
   const tax = order.isTaxExempt ? 0 : order.revenue * dtr;
   const opx = order.revenue * oer;
-  return { pf, sc2, oc, cm, tax, opx, net: cm - opx - tax, payKnown, dlvKnown, intlFreeShip, sfFreeEst };
+  return { pf, sc2, oc, cm, tax, opx, net: cm - opx - tax, payKnown, dlvKnown, intlFreeShip, sfFreeEst, missCost };
+};
+/* 官網一張單的每一行實收：結帳價×數量 − 該行折扣，再按比例調到「訂單營收−運費」，
+   商品表合計才等於訂單實收（跟門市、蝦皮同一種算法）。1–8 月的舊單沒有逐行折扣（share），
+   以前折扣完全沒扣，商品毛利貢獻全年多算約 55 萬（2026-12-23 全掃 A-1）。
+   傳進來的 order 營收要先扣掉部分退款 */
+const slLineNets = (order) => {
+  const nets = (order.items || []).map((it) =>
+    Math.max(0, (Number(it.price) || 0) * it.qty - (Number(it.share) || 0))
+  );
+  const sum = nets.reduce((a, v) => a + v, 0);
+  const goods = Math.max(0, order.revenue - (Number(order.shippingIncome) || 0));
+  return sum > 0 ? nets.map((v) => (v * goods) / sum) : nets;
 };
 
 /* 蝦皮退款口徑（2026-09-23 盤查 F04）：以前「退貨/退款狀態」只要非空就整單剔除，
@@ -5851,12 +7349,16 @@ const spOrderFin = (order, fp, costsMap) => {
   const opEx = fpPct(ofp, fp, "opExpense");
   const tx = fpPct(ofp, fp, "tax");
   let oCost = 0;
+  /* 有品項沒填成本：只給訂單表標「未填」用；整件退掉的不算（成本本來就不計） */
+  let missCost = false;
   (order.items || []).forEach((item) => {
-    const ic =
+    const has =
       Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
-      item.snapshotCost !== null
-        ? Number(item.snapshotCost) || 0
-        : Number(costsMap[item.key]) || 0;
+      item.snapshotCost !== null;
+    const ic = has
+      ? Number(item.snapshotCost) || 0
+      : Number(costsMap[item.key]) || 0;
+    if (!has && !(ic > 0) && rv.keepQty(item) > 0) missCost = true;
     oCost += ic * rv.keepQty(item);
   });
   /* 賣場優惠券：報表的「商品總價」已經是扣掉賣場券後的金額（2,693 筆實測 499/509 分毫不差），
@@ -5879,6 +7381,7 @@ const spOrderFin = (order, fp, costsMap) => {
     voucher,
     fee,
     oCost,
+    missCost,
     net,
     gp,
     opAmt,
@@ -5966,6 +7469,450 @@ const posOrderFin = (order, fp, costsMap, ratios) => {
     finalNet: gp - payFee - opAmt - txAmt,
     opEx,
     tx,
+  };
+};
+
+/* ─── 建議配方：沒填成本的商品，從三平台現有的配方推一份 ───────
+   以前每次都要截圖請人補，補的內容幾乎都是「照同名同規格抄」「同一支茶換倍數」「換一支茶」（2026-12-23 全掃 G-1）。
+   level：copy 照抄／scale 換倍數／swap 換茶＝可靠；ask＝請確認。推不出來回 null，不硬猜。
+   只給建議，按了「套用」才寫入，不蓋掉已有的配方或手填成本 */
+const sgClean = (s) => String(s || "").normalize("NFKC");
+const SG_PF = { sl: "官網", sp: "蝦皮", pos: "門市" };
+const SG_CN = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+/* 禮盒規格「兩支茶,款式」裡的款式（例：金萱+四季春,福悠然紅） */
+const sgVariant = (opt) => {
+  const o = sgClean(opt);
+  const i = o.includes("+") ? o.indexOf(",") : -1;
+  return i > -1 ? o.slice(i + 1).replace(/\s|\(.*?\)/g, "") : "";
+};
+const sgPack = (opt) =>
+  ["真空袋", "罐裝", "盒裝", "禮盒"].find((p) => sgClean(opt).includes(p)) || "";
+/* 品名主體：拿掉店名、角標、副標與克數，三個平台的寫法才對得起來 */
+const sgCore = (name) => {
+  let n = sgClean(name)
+    .replace(/^門市-/, "")
+    .replace(/^品牌\|/, "")
+    .replace(/【天下第一好茶】/, "")
+    .replace(/【(品牌提袋|精製茶|一斤|半斤|四兩)】/g, "|")
+    .trim();
+  const b = n.match(/^[【〔]\s*([^】〕]+?)\s*[】〕]/);
+  if (b) n = /限定|會員|加購|贈/.test(b[1]) ? n.slice(b[0].length).trim() : b[1];
+  /* 組合品：放了哪幾支茶也算進品名，不然「會員限定組 600g」的兩種組合會被當成同一個 */
+  if (/×| x /.test(n)) {
+    const seg = n.split("|");
+    const mix = seg.find((s) => /×| x /.test(s));
+    return (mix === seg[0] ? mix : seg[0] + mix).replace(/[\s-]+/g, "").replace(/x/g, "×");
+  }
+  return n
+    .split(/[|・(/【]|NT\$/)[0]
+    .replace(/[-\s]*\d+(\.\d+)?\s*(g|斤|兩)\b.*$/i, "")
+    .replace(/\s+/g, "")
+    .replace(/茶$/, "");
+};
+const sgGram = (name, opt) => {
+  const o = sgClean(opt);
+  if (/十斤送半/.test(o)) return 6300;
+  let m = o.match(/\((\d+)\s*g\)/i) || o.match(/^(\d+)\s*g/i);
+  if (m) return Number(m[1]);
+  m = o.match(/(\d+)\s*g\s*\*\s*(\d+)/i);
+  if (m) return m[1] * m[2];
+  if (/二兩/.test(o)) return 75;
+  if (/四兩/.test(o)) return 150;
+  if (/半斤/.test(o)) return 300;
+  m = o.match(/([一二三四五六七八九十])斤/);
+  if (m && !/斤價/.test(o)) return SG_CN[m[1]] * 600;
+  if (!o || /斤價/.test(o)) {
+    m = sgClean(name).match(/(\d+)\s*g/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+};
+const sgCount = (opt) => {
+  const m = sgClean(opt).match(/(\d+)\s*(包|入)/);
+  return m ? Number(m[1]) : null;
+};
+const sgOptKey = (o) =>
+  sgClean(o).replace(/標準規格/, "").replace(/\s+/g, "").replace(/[+,、×]/g, "");
+const sgMerge = (lines) => {
+  const m = {};
+  (lines || []).forEach((l) => {
+    m[l.compId] = (m[l.compId] || 0) + (Number(l.qty) || 0);
+  });
+  return m;
+};
+const sgSig = (m) =>
+  Object.entries(m)
+    .filter((x) => x[1])
+    .sort()
+    .map((x) => x[0] + "*" + Math.round(x[1] * 1e4) / 1e4)
+    .join("|");
+const sgLines = (m) =>
+  Object.entries(m)
+    .filter((x) => x[1] > 0)
+    .map(([compId, qty]) => ({ compId, qty: Math.round(qty * 1e4) / 1e4 }));
+/* 規格裡的茶名（雙罐禮盒＝兩支） */
+const sgTeas = (opt) => {
+  const full = sgClean(opt);
+  const o =
+    /g\s*,.*g$/.test(full) || /茶,.*茶/.test(full) ? full.replace(",", " ") : full.split(",")[0];
+  if (o.includes("+")) return o.split("+").map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  o.trim().split(/\s+/).forEach((p) => {
+    if (/^\d+\s*g$/i.test(p) && out.length) out[out.length - 1] += p;
+    else out.push(p);
+  });
+  return out;
+};
+const sgTea = (t) => t.replace(/\s+/g, "").replace(/茶(?=\d|$)/, "");
+/* 蝦皮的鍵是編號，規格名改掉、編號不變：同一個編號前後是不同的兩支茶，配方可能還是舊的，不拿來當範本
+   （4201057329_280571762205 由「清境+金萱」改成「金萱+四季春」，配方還掛清境） */
+const sgTeaChanged = (options) =>
+  new Set(
+    [...options]
+      .filter((o) => !sgPack(o) && sgTeas(o).length === 2)
+      .map((o) => sgTeas(o).map(sgTea).sort().join("+"))
+  ).size > 1;
+/* 一組雙罐禮盒的共用外盒＝每一款都有的組件 */
+const sgShell = (list) => {
+  const shell = {};
+  new Set(list.flatMap((r) => Object.keys(r.m))).forEach((id) => {
+    const min = Math.min(...list.map((r) => r.m[id] || 0));
+    if (min > 0) shell[id] = min;
+  });
+  return shell;
+};
+/* 扣掉外盒後，每一支茶各自用到哪些組件 */
+const sgLearnTeas = (list, shell) => {
+  const seen = {};
+  list.forEach((r) => {
+    const rest = {};
+    Object.entries(r.m).forEach(([id, q]) => {
+      const v = q - (shell[id] || 0);
+      if (v > 0) rest[id] = v;
+    });
+    const [a, b] = r.teas.map(sgTea);
+    [[a, b], [b, a]].forEach(([x, y]) => {
+      (seen[x] = seen[x] || []).push({ y, rest });
+    });
+  });
+  const out = {};
+  Object.entries(seen).forEach(([x, arr]) => {
+    const self = arr.find((z) => z.y === x);
+    if (self) {
+      out[x] = Object.fromEntries(Object.entries(self.rest).map(([i, v]) => [i, v / 2]));
+      return;
+    }
+    if (new Set(arr.map((z) => z.y)).size < 2) return;
+    const o = {};
+    Object.keys(arr[0].rest).forEach((id) => {
+      const mn = Math.min(...arr.map((z) => z.rest[id] || 0));
+      if (mn > 0) o[id] = mn;
+    });
+    if (Object.keys(o).length) out[x] = o;
+  });
+  /* 只搭過一種的：整包減掉已經知道的另一支 */
+  Object.entries(seen).forEach(([x, arr]) => {
+    if (out[x]) return;
+    const z = arr.find((k) => out[k.y]);
+    if (!z) return;
+    const o = { ...z.rest };
+    Object.entries(out[z.y]).forEach(([i, v]) => {
+      o[i] = (o[i] || 0) - v;
+    });
+    const p = Object.fromEntries(Object.entries(o).filter((e) => e[1] > 0));
+    if (Object.keys(p).length) out[x] = p;
+  });
+  return out;
+};
+/* rows：[{pf:"sl"|"sp"|"pos", key, name, option, lines}]；回傳 (item) => {lines, level, why, from} 或 null */
+const buildSuggest = (rows, components) => {
+  const idx = rows
+    .filter((r) => (r.lines || []).length && r.lines.every((l) => components[l.compId]))
+    .map((r) => ({
+      ...r,
+      core: sgCore(r.name),
+      g: sgGram(r.name, r.option),
+      n: sgCount(r.option),
+      pack: sgPack(r.option),
+      ok: sgOptKey(r.option),
+      m: sgMerge(r.lines),
+      teas: sgTeas(r.option),
+      va: sgVariant(r.option),
+      pid: r.pf === "sp" ? r.key.split("_")[0] : null,
+    }));
+  const compName = (id) => components[id]?.name || "";
+  const byName = (nm) => Object.keys(components).find((id) => components[id].name === nm);
+  const CAN = byName("茶罐(單罐)"),
+    BOX = byName("盒裝茶外盒");
+  /* 蝦皮品名很長，只留第一段 */
+  const label = (r) =>
+    `${SG_PF[r.pf]}「${r.pf === "sp" ? stripShop(r.name).split("｜")[0] : r.name}${
+      r.option && r.option !== "標準規格" ? ` ${r.option}` : ""
+    }」`;
+  const mulText = (r, k) => (k === 1 ? `照抄${label(r)}` : `${label(r)}的 ${k} 倍`);
+  const times = (m, k) => Object.fromEntries(Object.entries(m).map(([i, v]) => [i, v * k]));
+  const make = (m, level, why, from) => ({ lines: sgLines(m), level, why, from });
+  return (q) => {
+    const core = sgCore(q.name),
+      g = sgGram(q.name, q.option),
+      n = sgCount(q.option),
+      pack = sgPack(q.option),
+      ok = sgOptKey(q.option),
+      teas = sgTeas(q.option),
+      va = sgVariant(q.option),
+      opt = sgClean(q.option);
+    const pid = q.pf === "sp" ? q.key.split("_")[0] : null;
+    const uniq = (list) => {
+      const s = new Map();
+      list.forEach((r) => {
+        const k = sgSig(r.m);
+        if (!s.has(k)) s.set(k, r);
+      });
+      return [...s.values()];
+    };
+    /* 同平台有得抄就先抄同平台的 */
+    const pref = (list) => {
+      const same = list.filter((r) => r.pf === q.pf);
+      return same.length ? same : list;
+    };
+    /* 1. 完全同名同規格（官網↔門市） */
+    let c = idx.filter((r) => r.key === q.key && r.pf !== q.pf);
+    if (c.length) return make(c[0].m, "copy", `照抄${label(c[0])}`, c[0]);
+    const fam = pid ? idx.filter((r) => r.pid === pid) : [];
+    const famN = core ? idx.filter((r) => r.core === core) : [];
+    /* 2. 同商品同規格（舊品名，或另一個平台） */
+    c = famN.filter((r) => ok !== "" && r.ok === ok && (!g || !r.g || r.g === g));
+    if (c.length) {
+      const u = uniq(pref(c));
+      return u.length === 1
+        ? make(u[0].m, "copy", `照抄${label(u[0])}`, u[0])
+        : make(u[0].m, "ask", `照抄${label(u[0])}，但同規格有 ${u.length} 種配方`, u[0]);
+    }
+    /* 3. 單包克數一樣（沒寫規格的贈品、加購小包） */
+    if (g && !pack) {
+      c = famN
+        .concat(fam)
+        .filter(
+          (r) => r.g === g && (!r.pack || r.pack === "真空袋") && !/包裝|入/.test(r.teas[1] || "")
+        );
+      const u = uniq(pref(c));
+      if (u.length === 1) return make(u[0].m, "copy", `照抄${label(u[0])}`, u[0]);
+    }
+    /* 4. 同克數同包裝（蝦皮「四兩(75g*2),盒裝」＝官網「四兩(150g) 盒裝」） */
+    if (g && pack) {
+      const u = uniq(pref(famN.concat(fam).filter((r) => r.g === g && r.pack === pack)));
+      if (u.length === 1) return make(u[0].m, "copy", `照抄${label(u[0])}`, u[0]);
+    }
+    /* 5. 雙罐禮盒：外盒照同款，再放兩支茶 */
+    const pair =
+      teas.length === 2 &&
+      !pack &&
+      !/[一二三四五六七八九十]組|^[一二三四五六七八九十半]+斤|斤價|\d+\s*包$/.test(opt);
+    if (pair) {
+      const isPair = (r) => r.teas.length === 2 && !r.pack;
+      const F = (fam.length ? fam : famN).filter((r) => isPair(r) && r.va === va);
+      const use =
+        F.length >= 3 || famN.length < 3
+          ? F
+          : famN.filter((r) => isPair(r) && (!va || r.va === va));
+      if (use.length >= 2) {
+        const shell = sgShell(use);
+        if (Object.keys(shell).length < 3) return null;
+        const T = sgLearnTeas(use, shell);
+        const [a, b] = teas.map(sgTea);
+        let ta = T[a],
+          tb = T[b],
+          borrow = "";
+        /* 這款禮盒沒賣過這支茶：到別的雙罐禮盒借 */
+        if (!ta || !tb) {
+          const cores = [
+            ...new Set(
+              idx
+                .filter((r) => r.teas.length === 2 && /禮盒/.test(r.core) && r.core !== core)
+                .map((r) => r.core)
+            ),
+          ];
+          for (const cc of cores) {
+            const L = idx.filter((r) => r.core === cc && r.teas.length === 2);
+            if (L.length < 3) continue;
+            const T2 = sgLearnTeas(L, sgShell(L));
+            if (!ta && T2[a]) {
+              ta = T2[a];
+              borrow = cc;
+            }
+            if (!tb && T2[b]) {
+              tb = T2[b];
+              borrow = cc;
+            }
+            if (ta && tb) break;
+          }
+        }
+        if (ta && tb) {
+          const m = { ...shell };
+          [ta, tb].forEach((t) =>
+            Object.entries(t).forEach(([i, v]) => {
+              m[i] = (m[i] || 0) + v;
+            })
+          );
+          return borrow
+            ? make(m, "ask", `同款禮盒的外盒，茶葉用量參考「${borrow}」`, use[0])
+            : make(m, "swap", "同款禮盒的外盒，換成這兩支茶", use[0]);
+        }
+      }
+    }
+    /* 6. 同一支茶換倍數 */
+    if (g) {
+      const all = fam.concat(famN).filter((r) => r.g && g % r.g === 0);
+      const big = (list) => pref(list).sort((x, y) => y.g - x.g)[0];
+      const s = pack === "禮盒" ? null : big(all.filter((r) => r.g < g && r.pack === pack));
+      /* 罐裝的樣本不到 150g 時，罐數不會跟著倍數走，跳過 */
+      if (s && !(pack === "罐裝" && s.g < 150))
+        return make(times(s.m, g / s.g), "scale", mulText(s, g / s.g), s);
+      const v = big(all.filter((r) => r.pack === "真空袋" || r.pack === ""));
+      if (v && (pack === "罐裝" || pack === "盒裝")) {
+        const m = times(v.m, g / v.g);
+        /* 50g 一包的茶：一盒裝一包、一罐裝兩包；其餘 150g 一罐（盒） */
+        const s50 = Object.keys(v.m).some(
+          (i) => /50g$/.test(compName(i)) && !/150g$/.test(compName(i))
+        );
+        const cnt = Math.ceil(g / (s50 ? (pack === "盒裝" ? 50 : 100) : 150));
+        const box = pack === "罐裝" ? CAN : BOX;
+        if (box) m[box] = (m[box] || 0) + cnt;
+        return make(
+          m,
+          "ask",
+          `${mulText(v, g / v.g)}，加${pack === "罐裝" ? "茶罐" : "外盒"} ${cnt} 個`,
+          v
+        );
+      }
+      if (v && !pack)
+        return make(times(v.m, g / v.g), "scale", mulText(v, g / v.g), v);
+    }
+    /* 7. 大份量茶包：茶包換包數，束口袋每 200 包（絨布袋每 100 包）一個。
+       只認「茶包＋袋子」這種組成；禮盒、外盒的件數不照這個算法，不猜 */
+    if (n) {
+      const headOf = (s) => s.replace(/\d+(包|入).*$/, "");
+      const head = headOf(ok);
+      const r = head
+        ? pref(
+            fam.concat(famN).filter(
+              (x) =>
+                x.n &&
+                x.n !== n &&
+                headOf(x.ok) === head &&
+                Object.entries(x.m).every(
+                  ([i, v]) => v === x.n || /束口袋|絨布袋/.test(compName(i))
+                )
+            )
+          )[0]
+        : null;
+      if (r) {
+        const m = {};
+        Object.entries(r.m).forEach(([i, v]) => {
+          m[i] = v === r.n ? n : Math.ceil(n / (/絨布袋/.test(compName(i)) ? 100 : 200));
+        });
+        return make(m, "scale", `${label(r)}改成 ${n} 包`, r);
+      }
+    }
+    return null;
+  };
+};
+/* 毛利閘門：套用後毛利率不在 25%～85% 的，再可靠也降成「請確認」
+   （蝦皮把五斤拆成 20 包 150g 賣，照規格字抄會抄到整整五斤的成本）。沒有售價的贈品不擋 */
+const sgGate = (s, price, components) => {
+  if (!s) return null;
+  const cost = recipeCost(s.lines, components);
+  if (!(cost > 0)) return null;
+  const gm = price > 0 ? 1 - cost / price : null;
+  const odd = gm !== null && !(gm >= 0.25 && gm <= 0.85);
+  return { ...s, cost, gm, odd, sure: s.level !== "ask" && !odd };
+};
+/* 三平台現有的配方 → 建議引擎吃的清單。蝦皮的鍵是編號，品名規格要回訂單找，找不到的不用 */
+const suggestRows = (recipes, usage, spOrders) => {
+  const opts = {};
+  Object.values(spOrders || {}).forEach((o) =>
+    (o.items || []).forEach((i) => {
+      (opts[i.key] = opts[i.key] || new Set()).add(i.option || "");
+    })
+  );
+  return ["sl", "sp", "pos"].flatMap((pf) =>
+    Object.entries(recipes[pf] || {}).flatMap(([key, lines]) => {
+      const nm = usage[pf].nameMap[key];
+      if (pf === "sp" && (!nm || sgTeaChanged(opts[key] || []))) return [];
+      const cut = key.lastIndexOf("_");
+      return [
+        {
+          pf,
+          key,
+          name: nm?.name || (cut >= 0 ? key.slice(0, cut) : key),
+          option: nm?.option ?? (cut >= 0 ? key.slice(cut + 1) : ""),
+          lines,
+        },
+      ];
+    })
+  );
+};
+/* 成本還沒凍結的有效單：改成本、配方、單價只會動到這些。取消、整單退、門市測試單不算
+   （它們本來就不帶快照，算進來會一直說「還沒鎖」） */
+const openCostOrders = (pf, orders) =>
+  Object.values(orders || {}).flatMap((o) => {
+    const st = safeText(o.status);
+    const rev = Number(o.revenue) || 0;
+    const refunded = Number(o.refunded) || 0;
+    let dead;
+    if (pf === "sp") {
+      const rv = spRevenueOf(o);
+      dead = rv.isCanc || rv.isRef;
+    } else if (pf === "sl")
+      dead =
+        st.includes("取消") ||
+        st.includes("刪除") ||
+        (refunded > 0 && rev - refunded <= 0);
+    else
+      dead =
+        st.includes("取消") ||
+        st.includes("退款") ||
+        st.includes("已退") ||
+        (rev > 0 && rev <= POS_TEST_MAX);
+    if (dead) return [];
+    const keys = (o.items || [])
+      .filter((i) => i.snapshotCost === undefined || i.snapshotCost === null)
+      .map((i) => i.key);
+    return keys.length ? [{ ym: String(o.date || "").slice(0, 7), keys }] : [];
+  });
+/* 改一顆原料的單價會動到哪些平台的哪個月：[["蝦皮","2026-11"]]；空的＝全部已鎖 */
+const openMonthsOf = (compId, recipes, orders) =>
+  ["sl", "sp", "pos"].flatMap((pf) => {
+    const keys = new Set(
+      Object.entries(recipes[pf] || {})
+        .filter(([, ls]) => (ls || []).some((l) => l.compId === compId))
+        .map(([k]) => k)
+    );
+    const yms = new Set(
+      openCostOrders(pf, orders[pf])
+        .filter((o) => o.keys.some((k) => keys.has(k)))
+        .map((o) => o.ym)
+    );
+    return [...yms].sort().map((ym) => [SG_PF[pf], ym]);
+  });
+/* 改完單價的提示：只講畫面上看不到的（哪些月份會跟著變），配方數已經寫在那顆原料旁邊 */
+const priceNote = (months, curYm) => {
+  const late = months.filter(([, ym]) => ym < curYm);
+  if (late.length) {
+    const t = late
+      .slice(0, 3)
+      .map(([pf, ym]) => `${pf} ${ym.replace("-", "/")}`)
+      .join("、");
+    return {
+      late: true,
+      text: `${t}${late.length > 3 ? ` 等 ${late.length} 個月` : " "}還沒鎖，會跟著改`,
+    };
+  }
+  return {
+    late: false,
+    text: months.length
+      ? `還沒鎖的 ${curYm.replace("-", "/")} 會用新價，已鎖的月份不變`
+      : "已鎖的月份不變，之後匯入的單用新價",
   };
 };
 
@@ -6131,6 +8078,19 @@ const buildPosRecipe = (name, option, components) => {
   return null;
 };
 
+/* 門市匯入時自動帶配方：先用上面的規則；認不得、而官網有同名同規格的配方就照抄一份
+   （實測 67 條同鍵的配方兩邊完全相同，其中 57 條規則認不得、以前都要人補）（2026-12-23 全掃 G-5）。
+   不抄的：公版（另有自己的原料）、老闆已手填過成本的（配方會蓋掉手填）、用到已刪組件的 */
+const posAutoRecipe = (item, components, slRecipes, posCosts) => {
+  const hit = buildPosRecipe(item.name, item.option, components);
+  if (hit && hit.length) return hit;
+  const src = slRecipes?.[item.key];
+  if (!Array.isArray(src) || !src.length) return null;
+  if (/公版/.test(item.key) || Number(posCosts?.[item.key]) > 0) return null;
+  if (!src.every((l) => components?.[l.compId])) return null;
+  return src.map((l) => ({ compId: l.compId, qty: l.qty }));
+};
+
 /* ─── 期間比較（環比／同比） ─────────────────────────────────── */
 const CmpVal = ({ label, cur, prev }) => {
   let txt, c;
@@ -6154,9 +8114,58 @@ const CmpVal = ({ label, cur, prev }) => {
   );
 };
 
+/* 一張單的商品成本拆成「賣的」與「送的」（標了贈品、品名寫贈品、或結帳價 0） */
+const splitGift = (items, total, priceKey, qtyOf, unitOf) => {
+  let gift = 0;
+  /* 沒填成本的有幾列：賣的 noC、送的 noG（「差在哪」哪一項先不比） */
+  let noC = 0;
+  let noG = 0;
+  (items || []).forEach((it) => {
+    const isG =
+      it.isGift === true ||
+      safeText(it.name).includes("贈品") ||
+      !(numOrZero(it[priceKey]) > 0);
+    const unit = Number(it.snapshotCost ?? unitOf(it)) || 0;
+    if (isG) gift += unit * qtyOf(it);
+    if ((it.snapshotCost ?? null) === null && !(unit > 0) && qtyOf(it) > 0) {
+      if (isG) noG += 1;
+      else noC += 1;
+    }
+  });
+  return { cost: total - gift, gift, noC, noG };
+};
+/* 淨利率的分母要跟各頁大字一樣：門市只算成本齊全的營收（covRev），其他就是營收 */
+const marginOf = (m) => {
+  const base = m ? m.covRev ?? m.rev : 0;
+  return base > 0 ? roundRate(m.net / base) : null;
+};
+/* 淨利率差在哪：各項「每 100 元營收花掉幾元」，本期減基期。營業費是自己設的百分比，另外寫、不標好壞 */
+const MARGIN_PARTS = [
+  ["cost", "商品成本"],
+  ["gift", "贈品"],
+  ["ch", "通路費"],
+  ["tax", "稅"],
+  ["comm", "分潤"],
+];
+const marginDiff = (cur, prev) => {
+  if (marginOf(cur) === null || marginOf(prev) === null) return null;
+  if (cur.cost === undefined || prev.cost === undefined) return null;
+  const per100 = (m, k) => ((m[k] || 0) / (m.covRev ?? m.rev)) * 100;
+  return {
+    parts: MARGIN_PARTS.map(([k, l]) => ({
+      l,
+      d: Math.round((per100(cur, k) - per100(prev, k)) * 10) / 10,
+      /* 沒填的成本當 0 算，拿來比會變成「成本少了」 */
+      bad: (k === "cost" && (cur.noC || prev.noC)) || (k === "gift" && (cur.noG || prev.noG)),
+    })).filter((x) => x.bad || x.d !== 0),
+    opx: [per100(prev, "opx").toFixed(1), per100(cur, "opx").toFixed(1)],
+  };
+};
+
 /* partialDay：還沒過完的當月要比到第幾天（總覽傳三平台已匯入最後一天的最小值；
    平台頁不傳＝用該平台月表裡最後一個有單的日子） */
-function PeriodCompare({ monthly, sY, sM, partialDay }) {
+function PeriodCompare({ monthly, sY, sM, partialDay, noNote }) {
+  const [open, setOpen] = useState(false);
   const data = useMemo(() => {
     if (!monthly || sY === "All" || sY === "Custom") return null;
     /* 期間還沒結束（當月／當年）：本期只到最後匯入日，基期要切同一天數，
@@ -6168,33 +8177,39 @@ function PeriodCompare({ monthly, sY, sM, partialDay }) {
     const sumYear = (y, uptoMonth) => {
       let rev = 0,
         net = 0,
+        covRev = 0,
+        noComm = false,
         has = false;
       Object.entries(monthly).forEach(([k, v]) => {
         if (!k.startsWith(y + "-")) return;
         const mo = k.slice(5, 7);
         if (uptoMonth && mo > uptoMonth) return;
         has = true;
-        if (uptoMonth && mo === uptoMonth && partial) {
-          const s = sumDaysNet(v, k, Math.min(N, daysInYm(k)));
-          rev += s.rev;
-          net += s.net;
-        } else {
-          rev += v.rev;
-          net += v.net;
-        }
+        const s0 =
+          uptoMonth && mo === uptoMonth && partial
+            ? sumDaysNet(v, Math.min(N, daysInYm(k)))
+            : monthAll(v);
+        const s = y === sY ? s0 : sameComm(monthly[`${sY}-${mo}`], s0);
+        if (s.noComm) noComm = true;
+        rev += s.rev;
+        net += s.net;
+        covRev += s.covRev ?? s.rev;
       });
-      return has ? { rev, net } : null;
+      return has ? { rev, net, covRev, noComm } : null;
     };
-    /* 節慶型電商季節性強：同比（去年同期）優先，環比僅供參考 */
+    /* 節慶型電商季節性強：跟去年同月比優先，跟上月比僅供參考 */
     let cur;
     const groups = [];
     if (sM !== "All") {
       const curKey = `${sY}-${sM}`;
       const isPartial = partial && curKey === curYm;
-      const cut = (key) =>
-        isPartial ? sumDaysNet(monthly[key], key, Math.min(N, daysInYm(key))) : monthly[key];
+      const cut0 = (key) =>
+        isPartial
+          ? sumDaysNet(monthly[key], Math.min(N, daysInYm(key)))
+          : monthAll(monthly[key]);
       const tag = isPartial ? `（同期 1–${N} 日）` : "";
-      cur = cut(curKey);
+      cur = cut0(curKey);
+      const cut = (key) => sameComm(cur, cut0(key));
       const mNum = Number(sM);
       const pmKey =
         mNum === 1
@@ -6203,14 +8218,20 @@ function PeriodCompare({ monthly, sY, sM, partialDay }) {
       const pyKey = `${Number(sY) - 1}-${sM}`;
       if (monthly[pyKey])
         groups.push({
-          label: `同比 ${pyKey.replace("-", "/")}${tag}`,
+          label: "比去年",
+          at: `${mNum} 月${tag}`,
+          full: pyKey.replace("-", "/"),
           prev: cut(pyKey),
           primary: true,
         });
       if (monthly[pmKey])
         groups.push({
-          label: `環比 ${pmKey.replace("-", "/")}${tag}`,
+          label: "比上月",
+          at: `${Number(pmKey.slice(5))} 月${tag}`,
+          full: pmKey.replace("-", "/"),
           prev: cut(pmKey),
+          /* 只有跟上月比才拆「差在哪」 */
+          diff: cur ? marginDiff(cur, cut(pmKey)) : null,
         });
     } else {
       /* 當年：今年截至本月最後匯入日 vs 去年同一段（YTD 對 YTD） */
@@ -6229,64 +8250,192 @@ function PeriodCompare({ monthly, sY, sM, partialDay }) {
         : "";
       if (py)
         groups.push({
-          label: `同比 ${Number(sY) - 1}年${endLabel}`,
+          label: "比去年",
+          at: endLabel,
+          full: `${Number(sY) - 1} 年`,
           prev: py,
           primary: true,
         });
     }
     if (!cur || !groups.length) return null;
-    return { cur, groups };
+    return { cur, groups, noComm: groups.some((g) => g.prev?.noComm) };
   }, [monthly, sY, sM, partialDay]);
   if (!data) return null;
+  const mCur = marginOf(data.cur);
+  const more = data.groups.find((g) => g.diff);
   return (
-    <div className="hx-cmp" style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
-      {data.groups.map((g) => (
-        <div
-          key={g.label}
-          style={{
-            display: "inline-flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: "2px 10px",
-            padding: "5px 12px",
-            borderRadius: 8,
-            background: g.primary ? "var(--accent-dim)" : "var(--s2)",
-            border: `1px solid ${g.primary ? "var(--accent-bdr)" : "var(--s3)"}`,
-            fontSize: 11,
-            fontWeight: 600,
-          }}
-        >
-          <span
+    /* 能點的那顆會被撐到按鈕的高度，上緣少留 6px，整塊高度才不會變多 */
+    <div
+      className="hx-cmp"
+      style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: more ? 6 : 12 }}
+    >
+      {data.groups.map((g) => {
+        const Box = g.diff ? "button" : "div";
+        const mPrev = marginOf(g.prev);
+        return (
+          <Box
+            key={g.full}
+            title={`跟 ${g.full} 比`}
+            {...(g.diff
+              ? {
+                  type: "button",
+                  "aria-expanded": open,
+                  onClick: () => setOpen((v) => !v),
+                }
+              : {})}
             style={{
-              color: g.primary ? "var(--accent-text)" : "var(--t2)",
-              fontWeight: 700,
+              display: "inline-flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "2px 8px",
+              padding: "5px 12px",
+              borderRadius: 8,
+              background: g.primary ? "var(--accent-dim)" : "var(--s2)",
+              border: `1px solid ${g.primary ? "var(--accent-bdr)" : "var(--s3)"}`,
+              fontSize: 11,
+              fontWeight: 600,
             }}
           >
-            {g.label}
-          </span>
-          <CmpVal label="營收" cur={data.cur.rev} prev={g.prev.rev} />
-          <CmpVal label="淨利" cur={data.cur.net} prev={g.prev.net} />
+            <span
+              style={{
+                color: g.primary ? "var(--accent-text)" : "var(--t2)",
+                fontWeight: 700,
+              }}
+            >
+              {g.label} {g.at}
+            </span>
+            <CmpVal label="營收" cur={data.cur.rev} prev={g.prev.rev} />
+            <CmpVal label="淨利" cur={data.cur.net} prev={g.prev.net} />
+            {/* 淨利率寫前後兩個值，不寫成 %，免得跟左邊兩顆的成長率混在一起 */}
+            {mCur !== null && mPrev !== null && (
+              <span
+                style={{ display: "inline-flex", gap: 4, alignItems: "center", whiteSpace: "nowrap" }}
+              >
+                <span style={{ color: "var(--t3)" }}>淨利率</span>
+                <span style={{ fontFamily: mono, fontWeight: 700, color: "var(--t2)" }}>
+                  {fmtP(mPrev)} →{" "}
+                  <span
+                    style={{
+                      color:
+                        mCur > mPrev ? "var(--up)" : mCur < mPrev ? "var(--dn)" : "var(--t2)",
+                    }}
+                  >
+                    {fmtP(mCur)}
+                  </span>
+                </span>
+              </span>
+            )}
+            {g.diff && (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 2,
+                  color: "var(--t2)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                差在哪
+                {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </span>
+            )}
+          </Box>
+        );
+      })}
+      {open && more && (
+        <div style={{ flex: "1 1 100%", fontSize: 12, color: "var(--t2)", lineHeight: 1.7 }}>
+          {/* 1 個百分點＝每 100 元營收差 1 元，寫成元比較好懂 */}
+          跟 {more.at}比，每 100 元營收：
+          {more.diff.parts.length
+            ? more.diff.parts.map((x, i) => (
+                <span key={x.l}>
+                  {i ? "、" : ""}
+                  {x.l}
+                  {x.bad ? (
+                    "先不比（有品項沒填成本）"
+                  ) : (
+                    <b style={{ color: x.d > 0 ? "var(--dn)" : "var(--up)" }}>
+                      {x.d > 0 ? "多" : "少"} {Math.abs(x.d).toFixed(1)} 元
+                    </b>
+                  )}
+                </span>
+              ))
+            : "各項花費差不到 0.1 元"}
+          {more.diff.opx[0] !== more.diff.opx[1]
+            ? `；營業費率 ${more.diff.opx[0]}% → ${more.diff.opx[1]}%`
+            : `；營業費率一樣是 ${more.diff.opx[1]}%`}
         </div>
-      ))}
-      {/* 沒有去年資料就不顯示同比（09-04 老闆不匯 2025 報表；以前掛「匯入去年報表後顯示」，2026-11-03 稽核拿掉） */}
+      )}
+      {data.noComm && !noNote && (
+        <div style={{ flex: "1 1 100%", fontSize: 10, color: "var(--t3)" }}>
+          {sM === "All"
+            ? "※ 蝦皮今年有月份還沒填分潤，兩邊都先不扣那個月的分潤來比"
+            : `※ 蝦皮 ${Number(sM)} 月還沒填分潤，兩邊都先不扣分潤來比`}
+        </div>
+      )}
+      {/* 沒有去年資料就不顯示跟去年比（09-04 老闆不匯 2025 報表；以前掛「匯入去年報表後顯示」，2026-11-03 稽核拿掉） */}
     </div>
   );
 }
 
 /* ─── 訂單展開明細 ───────────────────────────────────────────── */
-function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
-  const costOf = (item) =>
+/* 配方寫成一行字：「梨山茶×1＋茶罐×2」；沒掛配方回 null。三頁明細共用 */
+const recipeTextOf = (recipes, components, key) => {
+  const ls = recipes?.[key];
+  if (!ls || !ls.length) return null;
+  return ls
+    .map((l) => `${components?.[l.compId]?.name || "（組件已刪）"}×${l.qty}`)
+    .join("＋");
+};
+function OrderDetail({ order, isSL, slFp, slCosts, spCosts, recipes, components }) {
+  const has = (item) =>
     Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
-    item.snapshotCost !== null
+    item.snapshotCost !== null;
+  const costOf = (item) =>
+    has(item)
       ? Number(item.snapshotCost) || 0
       : Number((isSL ? slCosts : spCosts)[item.key]) || 0;
+  /* 有幾項沒填成本：沒填的當 0 算，淨利會偏高，要寫在成本那一行 */
+  const missN = order.missCost
+    ? (order.items || []).filter(
+        (it) =>
+          !has(it) &&
+          !(costOf(it) > 0) &&
+          !(order.soldQtyOf && order.soldQtyOf(it) === 0)
+      ).length
+    : 0;
+  const costLabel = missN > 0 ? `商品成本（⚠ 有 ${missN} 項未填）` : "商品成本";
+  /* 官網：商品合計怎麼變成訂單營收（以前沒寫客人付的運費，加起來對不上）。對得起來才寫成算式 */
+  const lineSum = (order.items || []).reduce(
+    (s, it) => s + (Number(it.price) || 0) * it.qty,
+    0
+  );
+  const shipIn = isSL ? numOrZero(order.shippingIncome) : 0;
+  const parts = isSL
+    ? [
+        [numOrZero(order.voucherAmount), "−", "優惠折讓"],
+        [shipIn, "＋", "客人付運費"],
+        [numOrZero(order.refunded), "−", "已退款"],
+      ].filter(([v]) => v > 0)
+    : [];
+  const sumOk =
+    parts.length > 0 &&
+    Math.abs(
+      parts.reduce((s, [v, sign]) => (sign === "＋" ? s + v : s - v), lineSum) -
+        order.revenue
+    ) < 1;
+  const sumText = sumOk
+    ? `商品合計 ${fmt$(lineSum)}${parts
+        .map(([v, sign, t]) => ` ${sign} ${t} ${fmt$(v)}`)
+        .join("")} ＝ 訂單營收 ${fmt$(order.revenue)}`
+    : "";
 
   const lines = isSL
     ? (() => {
         const fin = slOrderFin(order, slFp, slCosts);
         return [
           { l: "訂單營收", v: order.revenue },
-          { l: "商品成本", v: -fin.oc, neg: true },
+          { l: costLabel, v: -fin.oc, neg: true },
           {
             l: `金流手續費（${order.paymentMethod || "—"}${
               fin.payKnown ? "" : " ⚠ 比不到費率表，套 2.2%"
@@ -6322,17 +8471,25 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
     : [
         { l: "商品總價（含補貼還原・已扣賣場券）", v: order.localGross },
         { l: "平台手續費＋金流＋蝦幣回饋", v: -order.totalOrderFee, neg: true },
-        { l: "商品成本", v: -order.orderCost, neg: true },
+        { l: costLabel, v: -order.orderCost, neg: true },
         { l: "通路後毛利", v: order.grossProfit, sub: true },
         { l: "內部營業費", v: -order.orderOpExpense, neg: true },
         { l: "稅賦（以買家支付計）", v: -order.orderTax, neg: true },
         { l: "分潤前淨利", v: order.finalNetProfit, bold: true },
       ];
+  /* 缺成本時毛利、淨利算不準，跟訂單表一樣寫「—」 */
+  if (missN > 0)
+    lines.forEach((r) => {
+      if (r.sub || r.bold) r.v = null;
+    });
 
   const metaBits = isSL
     ? [
         order.status && `狀態：${order.status}`,
-        order.voucherAmount > 0 && `優惠折讓：${fmt$(order.voucherAmount)}`,
+        !sumOk &&
+          order.voucherAmount > 0 &&
+          `優惠折讓：${fmt$(order.voucherAmount)}`,
+        !sumOk && shipIn > 0 && `客人付運費：${fmt$(shipIn)}`,
         Number(order.refunded) > 0 &&
           `⚠ 已退款 ${fmt$(order.refunded)}（營收已扣成淨額）`,
         order.hasReturn && !(Number(order.refunded) > 0) && "⚠ 此訂單有退貨單",
@@ -6347,7 +8504,7 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
               : ""
           }`,
         numOrZero(order.sellerVoucher) > 0 &&
-          `賣場優惠券 ${fmt$(order.sellerVoucher)}（報表的商品總價已扣除，不重複扣）`,
+          `已扣賣場券 ${fmt$(order.sellerVoucher)}`,
         numOrZero(order.buyerTotal) > 0 &&
           `買家總支付：${fmt$(order.buyerTotal)}`,
       ].filter(Boolean);
@@ -6379,21 +8536,23 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
           /* 蝦皮部分退款：跟 spOrderFin 同一個 keepQty，退掉的件數不算營收成本（複審 B5） */
           const kq = !isSL && order.soldQtyOf ? order.soldQtyOf(it) : it.qty;
           const rq = (it.qty || 0) - (kq || 0);
+          const rc = recipeTextOf(recipes, components, it.key);
           return (
+            /* 版型跟門市明細同一套：品名與金額一行，下面小字寫成本來源 */
             <div
               key={i}
-              className="od-item"
               style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: 10,
                 padding: "5px 0",
                 borderBottom: "1px dashed var(--s3)",
                 fontSize: 12,
               }}
             >
+            <div
+              className="od-item"
+              style={{ display: "flex", justifyContent: "space-between", gap: 10 }}
+            >
               <span style={{ color: "var(--t1)", minWidth: 0 }}>
-                {it.name}
+                {stripShop(it.name)}
                 {it.option ? `（${it.option}）` : ""} × {it.qty}
                 {rq > 0 && (
                   <span style={{ color: "var(--wn)" }}>（退 {rq}）</span>
@@ -6411,7 +8570,17 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
               >
                 {fmt$(price * kq)} ／ 成本{" "}
                 {c > 0 ? (
-                  fmt$(c * kq)
+                  <>
+                    {fmt$(c * kq)}
+                    {has(it) && (
+                      <span
+                        style={{ fontSize: 10, color: "var(--t3)", marginLeft: 3 }}
+                        title="此筆成本已隨本期快照鎖定，不受之後改原料價影響"
+                      >
+                        鎖
+                      </span>
+                    )}
+                  </>
                 ) : (
                   <span style={{ color: "var(--wn)", fontWeight: 700 }}>
                     未填
@@ -6419,8 +8588,29 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
                 )}
               </span>
             </div>
+            <div
+              style={{
+                fontSize: 10,
+                color: rc ? "var(--accent-text)" : "var(--t3)",
+                marginTop: 2,
+              }}
+            >
+              {rc
+                ? `配方：${rc}`
+                : c > 0
+                ? "手填成本"
+                : "無成本來源——到成本資料庫掛配方或填成本"}
+            </div>
+            </div>
           );
         })}
+        {sumText && (
+          <div
+            style={{ fontSize: 11, color: "var(--t3)", marginTop: 8, lineHeight: 1.8 }}
+          >
+            {sumText}
+          </div>
+        )}
         {metaBits.length > 0 && (
           <div
             style={{
@@ -6461,16 +8651,19 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts }) {
               style={{
                 fontFamily: mono,
                 fontWeight: r.bold ? 800 : 600,
-                color: r.bold
-                  ? r.v >= 0
-                    ? "var(--up)"
-                    : "var(--dn)"
-                  : r.neg
-                  ? "var(--dn)"
-                  : "var(--t1)",
+                color:
+                  r.v === null
+                    ? "var(--t3)"
+                    : r.bold
+                    ? r.v >= 0
+                      ? "var(--up)"
+                      : "var(--dn)"
+                    : r.neg
+                    ? "var(--dn)"
+                    : "var(--t1)",
               }}
             >
-              {fmt$(r.v)}
+              {r.v === null ? (r.bold ? "—（缺成本）" : "—") : fmt$(r.v)}
             </span>
           </div>
         ))}
@@ -6508,23 +8701,10 @@ function POSOrderDetail({
       : posRatioUnit(it, costsEff, ratios) !== null
       ? Number(ratios[it.key])
       : null;
-  const recipeOf = (key) => {
-    const ls = recipes?.[key];
-    if (!ls || !ls.length) return null;
-    return ls
-      .map((l) => `${components?.[l.compId]?.name || "（組件已刪）"}×${l.qty}`)
-      .join("＋");
-  };
+  const recipeOf = (key) => recipeTextOf(recipes, components, key);
   const items = order.items || [];
-  const lineSum = items.reduce(
-    (s, it) => s + (Number(it.price) || 0) * (it.qty || 1),
-    0
-  );
   /* revenue 已是扣退貨後淨額，退貨金額不能再算成「全單折扣」 */
-  const discount =
-    lineSum > 0
-      ? Math.max(0, lineSum - order.revenue - (Number(order.refundAmt) || 0))
-      : 0;
+  const discount = posDiscountOf(order);
   const feeLine = order.payFee > 0 && {
     l: `刷卡手續費（${(POS_CARD_FEE.rate * 100).toFixed(1)}%）`,
     v: -order.payFee,
@@ -6766,6 +8946,344 @@ function POSOrderDetail({
   );
 }
 
+/* 目前在看的期間換成起訖日（改選「自訂區間」時先帶入）：單月＝1 號到月底，全年＝1/1–12/31，歷年＝有資料的頭尾兩年 */
+const rangeOfPeriod = (y, m, years) => {
+  if (y === "All") {
+    const ys = [...(years || [])].map(String).filter(Boolean).sort();
+    return ys.length
+      ? { from: `${ys[0]}-01-01`, to: `${ys[ys.length - 1]}-12-31` }
+      : { from: "", to: "" };
+  }
+  if (m === "All") return { from: `${y}-01-01`, to: `${y}-12-31` };
+  const ym = `${y}-${m}`;
+  return { from: `${ym}-01`, to: `${ym}-${String(daysInYm(ym)).padStart(2, "0")}` };
+};
+
+/* 擋下操作時講清楚是哪一種狀況：連不上雲端的，等再久燈也不會變綠，不能叫人等 */
+const syncMsg = (dead, sync, online, what = "操作") =>
+  dead
+    ? `雲端讀取中斷，請重新整理頁面後再${what}`
+    : !online
+    ? `目前離線，連上網路後再${what}`
+    : sync === "error"
+    ? "連不上雲端，請重新整理；還是不行請過一陣子再開"
+    : `雲端同步中，請等右上角同步燈變綠再${what}`;
+
+/* ─── 匯入報表：認平台、比新舊、整理結果（2026-12-23）──────────── */
+const IMP_NAME = { shopline: "官網", shopee: "蝦皮", pos: "門市" };
+/* 門市兩份報表的名字，與只到一份時等多久（30 分鐘） */
+const POS_FILE = { trans: "交易明細", orders: "訂單明細" };
+const POS_STAGE_TTL = 30 * 60 * 1000;
+/* 看檔頭認是哪個平台的報表，只認那個平台才有的欄位（門市兩份報表都有「交易號碼」）。
+   認不出回 null，照目前那一頁處理：官網報表匯出時少勾欄位，不可以被猜成門市 */
+const detectReport = (head) => {
+  const h = (head || []).map(nzKey);
+  const has = (n) => h.some((x) => x.includes(n));
+  if (h.includes("商品ID")) return "shopee";
+  if (has("購物車編號") || has("送貨方式")) return "shopline";
+  if (has("交易號碼")) return "pos";
+  return null;
+};
+/* 門市報表的資料到哪一天（交易明細看交易日期、訂單明細看訂單日期），讀不到回空字串 */
+const posLastDay = (rows) => {
+  const i = (rows?.[0] || []).findIndex((h) => /交易日期|訂單日期/.test(nzKey(h)));
+  if (i < 0) return "";
+  return rows.slice(1).reduce((m, r) => {
+    const d = normDate(safeText(r?.[i]));
+    return !d.startsWith("1970") && d > m ? d : m;
+  }, "");
+};
+/* 門市報表：是哪一份、有哪些單號 */
+const posFileInfo = (rows) => {
+  const h = (rows?.[0] || []).map(nzKey);
+  const i = h.findIndex((x) => x.includes("訂單號碼"));
+  const kind = h.some((x) => x.includes("商品名稱")) ? "orders" : "trans";
+  const ids = new Set(
+    (rows || [])
+      .slice(1)
+      .map((r) => safeText(r?.[i]).replace(/^#/, ""))
+      .filter(Boolean)
+  );
+  return { kind, ids, day: posLastDay(rows) };
+};
+/* 一次放好幾份（或先前已留著一份）：單號重疊最多的兩份湊一對，依資料最後一天先後排。
+   以前照日期排、兩兩相接，兩個月的檔日期交錯時會配錯，前一個月整批沒進帳 */
+const pairPosFiles = (list) => {
+  const orders = list.filter((x) => x.kind === "orders");
+  const trans = list.filter((x) => x.kind === "trans");
+  const n = orders.map((o) => trans.map((x) => [...o.ids].filter((id) => x.ids.has(id)).length));
+  /* 挑「全部加起來重疊最多」的配法。一對一對挑最大的，訂單明細往前多抓一個月時會配錯 */
+  const memo = {};
+  const best = (i, used) => {
+    if (i === orders.length) return { n: 0, gap: 0, pairs: [] };
+    const key = `${i}|${used.join()}`;
+    if (memo[key]) return memo[key];
+    let top = null;
+    [...trans.keys(), -1].forEach((k) => {
+      if (k >= 0 && (!n[i][k] || used.includes(k))) return;
+      const r = best(i + 1, k < 0 ? used : [...used, k].sort((a, b) => a - b));
+      const hit = k < 0 ? 0 : n[i][k];
+      const sum = r.n + hit;
+      /* 重疊一樣多時，選兩份內容比較接近的（多出來的單比較少） */
+      const gap = r.gap + (k < 0 ? 0 : orders[i].ids.size + trans[k].ids.size - 2 * hit);
+      if (!top || sum > top.n || (sum === top.n && gap < top.gap))
+        top = { n: sum, gap, pairs: k < 0 ? r.pairs : [[orders[i], trans[k]], ...r.pairs] };
+    });
+    return (memo[key] = top);
+  };
+  const { pairs } = best(0, []);
+  const used = new Set(pairs.flat());
+  const day = (l) => l.map((x) => x.day).sort().pop() || "";
+  return {
+    pairs: pairs.sort((a, b) => day(a).localeCompare(day(b))),
+    rest: list.filter((x) => !used.has(x)).sort((a, b) => a.day.localeCompare(b.day)),
+  };
+};
+/* 訂單走到哪一步，數字大＝比較後面；不認得的狀態回 0（不拿來比） */
+const orderStage = (status) => {
+  const s = safeText(status);
+  if (/取消|不成立|刪除|已退款/.test(s)) return 9;
+  if (s.startsWith("已完成")) return s.includes("鑑賞期") ? 7 : 8;
+  return { 處理中: 2, 已確認: 2, 待出貨: 3, 運送中: 4, 已送達: 5 }[s] || 0;
+};
+/* 這份報表裡的單比手上那張舊＝選到之前下載的檔：狀態倒退，或退款不見了 */
+const isStaleRow = (old, next) => {
+  const a = orderStage(old.status);
+  const b = orderStage(next.status);
+  if (a && b && b !== a) return b < a;
+  return (
+    numOrZero(old.refunded) > numOrZero(next.refunded) ||
+    (safeText(old.refundStatus).includes("同意") && !safeText(next.refundStatus))
+  );
+};
+/* 不計入營收的單（取消、整單退款、門市測試單），判斷跟三平台的彙總一致 */
+const impDead = (pf, o) => {
+  const st = safeText(o?.status);
+  if (pf === "shopee") {
+    const r = spRevenueOf(o);
+    return r.isCanc || r.isRef;
+  }
+  if (pf === "pos") {
+    const rev = numOrZero(o.revenue);
+    return /取消|退款|已退/.test(st) || (rev > 0 && rev <= POS_TEST_MAX);
+  }
+  const rf = numOrZero(o.refunded);
+  return /取消|刪除/.test(st) || (rf > 0 && numOrZero(o.revenue) - rf <= 0);
+};
+/* 這張單算進營收的金額 */
+const impVal = (pf, o) =>
+  !o || impDead(pf, o)
+    ? 0
+    : pf === "shopee"
+    ? spRevenueOf(o).gross
+    : numOrZero(o.revenue) - (pf === "shopline" ? numOrZero(o.refunded) : 0);
+/* 合併前後比一次：新增幾張、更新幾張（內容真的有變的）、哪些舊單的營收變了（取消、退款、改金額） */
+const impDiff = (pf, prev, next, ids) => {
+  const d = { add: 0, upd: 0, moved: [] };
+  ids.forEach((id) => {
+    const a = prev[id];
+    if (!a) {
+      d.add++;
+      return;
+    }
+    if (stableStringify(deepClean(a)) !== stableStringify(deepClean(next[id]))) d.upd++;
+    const from = impVal(pf, a);
+    const to = impVal(pf, next[id]);
+    if (Math.abs(from - to) >= 1)
+      d.moved.push({
+        ym: String(a.date).slice(0, 7),
+        diff: to - from,
+        gone: to === 0,
+        locked: !!a.snapshotFeeParams,
+      });
+  });
+  return d;
+};
+const md = (d) => `${Number(String(d).slice(5, 7))}/${Number(String(d).slice(8, 10))}`;
+const mdRange = (list) => {
+  const s = (list || []).filter((d) => d && !String(d).startsWith("1970")).sort();
+  if (!s.length) return "";
+  const [a, b] = [md(s[0]), md(s[s.length - 1])];
+  return a === b ? a : `${a}–${b}`;
+};
+/* 門市單號開頭是開單時間（UTC），換成台灣日期；POS 訂單明細就是照這一天抓的 */
+const posIdDate = (id) => {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})/.exec(String(id));
+  if (!m) return "";
+  const t = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] + 8));
+  return Number.isNaN(t.getTime()) ? "" : t.toISOString().slice(0, 10);
+};
+/* 舊單營收變動：分「變成取消或退款」跟「改了金額」，各月各算，已鎖定的月份標出來 */
+const impMovedNotes = (moved) =>
+  [true, false]
+    .map((gone) => {
+      const l = moved.filter((x) => x.gone === gone);
+      if (!l.length) return null;
+      const by = {};
+      l.forEach((x) => {
+        const b = by[x.ym] || (by[x.ym] = { diff: 0, locked: false });
+        b.diff += x.diff;
+        b.locked = b.locked || x.locked;
+      });
+      const at = Object.keys(by)
+        .sort()
+        .map(
+          (ym) =>
+            `${ym.replace("-", "/")} 營收${by[ym].diff < 0 ? "少" : "多"} ${fmt$(
+              Math.abs(by[ym].diff)
+            )}${by[ym].locked ? "（已鎖定的月份）" : ""}`
+        );
+      return {
+        w: true,
+        t: `${l.length} 張先前匯過的單${
+          gone ? "變成取消或退款" : "改了金額"
+        }，${at.join("、")}`,
+      };
+    })
+    .filter(Boolean);
+/* 還沒定案的單：之後取消或退貨，要再匯一次才扣得掉。下個月 15 號多半都定案了；已經過了就再等一週 */
+const impOpenNote = (pf, orders, ids, dates, now = new Date()) => {
+  const open = ids
+    .map((id) => orders[id])
+    .filter((o) => o && !impDead(pf, o) && !safeText(o.status).startsWith("已完成"));
+  if (!open.length) return null;
+  const amt = fmt$(open.reduce((s, o) => s + impVal(pf, o), 0));
+  if (pf === "pos")
+    return {
+      t: `${open.length} 張還沒收款（${amt}），之後付款或取消，匯下個月的報表就會更新`,
+    };
+  const s = dates.filter((d) => !d.startsWith("1970")).sort();
+  const last = s[s.length - 1] || "";
+  let d = new Date(Number(last.slice(0, 4)), Number(last.slice(5, 7)), 15);
+  if (!(d > now)) d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7);
+  const one = s.length > 0 && s[0].slice(0, 7) === last.slice(0, 7);
+  return {
+    t: `還有 ${open.length} 張沒定案（${amt}），${d.getMonth() + 1}/${d.getDate()} 後再匯一次${
+      one ? ` ${Number(last.slice(5, 7))} 月報表` : "同一段日期的報表"
+    }`,
+  };
+};
+/* 這批單裡還沒有成本的商品。口徑跟主卡的「未填成本 N」一樣：取消單、已凍結成本的列、
+   掛了成本率的門市泛稱鍵都不算；用合併後的單數，重匯已鎖定的月份才不會誤報 */
+const impMissCosts = (pf, orders, ids, costs, ratios) => {
+  const miss = {};
+  ids.forEach((id) => {
+    const o = orders[id];
+    if (!o || impDead(pf, o)) return;
+    const keep = pf === "shopee" ? spRevenueOf(o).keepQty : null;
+    (o.items || []).forEach((i) => {
+      if (Object.prototype.hasOwnProperty.call(i, "snapshotCost") && i.snapshotCost !== null)
+        return;
+      if (Number(costs[i.key]) > 0 || (pf === "pos" && Number(ratios?.[i.key]) > 0)) return;
+      if (keep && !(keep(i) > 0)) return;
+      const ym = String(o.date).slice(0, 7);
+      const m = miss[i.key];
+      if (!m || ym > m.ym)
+        miss[i.key] = {
+          k: i.key,
+          ym,
+          name: `${stripShop(i.name)}${i.option ? `（${i.option}）` : ""}`,
+        };
+    });
+  });
+  return Object.values(miss);
+};
+/* 門市：交易有、商品明細沒有的單。看缺的是比較新還是比較舊的單，才知道要換檔還是往前多抓 */
+const posMissingNote = (ids, orders, from, to) => {
+  if (!ids.length) return null;
+  const days = ids.map((id) => posIdDate(id) || String(orders[id]?.date || "")).sort();
+  const amt = fmt$(ids.reduce((s, id) => s + impVal("pos", orders[id]), 0));
+  const last = days[days.length - 1];
+  const how =
+    to && last > to
+      ? `訂單明細只到 ${md(to)}，請換一份匯到 ${md(last)} 的`
+      : from && days[0] < from
+      ? "訂單明細的日期往前多抓一個月再匯一次就會補齊"
+      : "請重新匯出訂單明細再匯一次";
+  return {
+    w: true,
+    t: `${ids.length} 張交易沒有對到商品明細（${mdRange(
+      days
+    )}，${amt}），先算營收、不算毛利。${how}`,
+  };
+};
+/* 「上次匯入」：三平台共用，放在匯入框下面。右下角通知只留一句，細節留在這裡，到下次匯入才換掉 */
+const ImportResult = ({ res, filled, onToggle, onFix }) => {
+  if (!res?.at) return null;
+  const d = new Date(res.at);
+  /* 缺成本那行用現在的成本表重算：補好一項少一項，全補完就不顯示 */
+  const notes = (res.notes || [])
+    .map((x) => {
+      if (!x.miss) return x;
+      const left = x.miss.filter((m) => !filled(m.k));
+      return left.length
+        ? {
+            w: true,
+            /* 剩下的可能在比較早的月份 */
+            fix: left.map((m) => m.ym || x.ym).sort().pop(),
+            t: `${left.length} 項還沒填成本：${left
+              .slice(0, 3)
+              .map((m) => m.name)
+              .join("、")}${left.length > 3 ? "…" : ""}`,
+          }
+        : null;
+    })
+    .filter(Boolean);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const line = { fontSize: 11, lineHeight: 1.6, marginTop: 6, overflowWrap: "anywhere" };
+  return (
+    <div
+      className="imp-res"
+      style={{
+        border: "1px solid var(--s3)",
+        borderRadius: 10,
+        padding: res.open ? "4px 10px 10px" : "4px 10px",
+        color: "var(--t2)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <span style={{ fontSize: 11, fontWeight: 700, flex: 1, minWidth: 0 }}>
+          上次匯入 {d.getMonth() + 1}/{d.getDate()} {hm}
+        </span>
+        <Btn
+          v="ghost"
+          onClick={onToggle}
+          aria-expanded={!!res.open}
+          aria-label={res.open ? "收起上次匯入的結果" : "展開上次匯入的結果"}
+          style={iconBtn}
+        >
+          {res.open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+        </Btn>
+      </div>
+      {res.open && (
+        <>
+          <div style={{ fontSize: 11, lineHeight: 1.6 }}>
+            資料 {res.range || "—"}
+            <br />
+            {res.n} 張（新增 {res.add}、更新 {res.upd}）
+          </div>
+          {notes.map((x, i) => (
+            <div key={i} style={{ ...line, color: x.w ? "var(--wn)" : "var(--t2)" }}>
+              {x.w ? "⚠ " : ""}
+              {x.t}
+              {x.fix && (
+                <div>
+                  <Btn
+                    onClick={() => onFix(x.fix)}
+                    style={{ fontSize: 10, padding: "3px 12px", marginTop: 4 }}
+                  >
+                    去補
+                  </Btn>
+                </div>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+    </div>
+  );
+};
+
 /* ─── Main App ───────────────────────────────────────────────── */
 function ProfitCenter() {
   const [theme, setTheme] = useState(() => gl(SK.theme, "light"));
@@ -6791,6 +9309,12 @@ function ProfitCenter() {
   const [posRatios, setPosRatios] = useState(() => gl(SK.posRatios, {}));
   /* 門市匯入：兩份 xls 分次拖入，先進暫存區、湊齊再 join */
   const posStage = useRef({ trans: null, orders: null });
+  /* 只到一份時顯示在匯入框上（posStage 是 ref，改了畫面不會動） */
+  const [posWait, setPosWait] = useState(null);
+  /* 上次匯入的結果，三平台各留一份，存這台電腦；impDone＝剛做完的那一批 */
+  const [impLast, setImpLast] = useState(() => gl(SK.impLast, {}));
+  const [impDone, setImpDone] = useState(null);
+  const [impBusy, setImpBusy] = useState(false);
   /* 門市通路過濾：KPI 預設只算「現場零售」（老闆 2026-08-18 定）；
      其他通路（經銷／電話／Omnichat…）仍顯示在通路表上、數字照算，勾了才計入 KPI。
      用「計入清單」而非「排除清單」：之後新出現的通路自動不計入，不會偷偷灌進零售 KPI */
@@ -6853,11 +9377,15 @@ function ProfitCenter() {
   const dCompSearch = useDebounced(compSearch);
   const [cleanupOnly, setCleanupOnly] = useState(false);
   const [soldOnly, setSoldOnly] = useState(false);
+  /* 「只看未填」：打開那一刻把缺成本的鍵記成一份名單（Set），填好的那列不會瞬間消失；null＝沒開 */
+  const [missKeys, setMissKeys] = useState(null);
+  /* 從總覽提醒、頁首標籤直接跳到某張清單：to＝top｜loss｜miss｜channels，做完就清掉 */
+  const [jump, setJump] = useState(null);
+  const [posFocus, setPosFocus] = useState(null);
 
   const fRef = useRef({});
   const cRef = useRef(null);
   const cDoc = useRef(null);
-  const firstMissRef = useRef(null);
   const prevSlMonthlyHashes = useRef({});
   const prevSpMonthlyHashes = useRef({});
   const prevPosMonthlyHashes = useRef({});
@@ -6870,6 +9398,11 @@ function ProfitCenter() {
      自己的 echo 內容相同→不重套；別台的變動內容不同→一定套用——不再被 50ms 視窗、
      兩台時鐘快慢、同批 meta 先到等條件擋掉（2026-09-03 盤查 M22–M25） */
   const lastMetaCore = useRef(null);
+  /* 上次跟雲端一致的設定（物件）：別台的設定送到時，拿它判斷這台改過哪幾格（mergeMeta） */
+  const metaBase = useRef(null);
+  /* 設定檔快滿只提醒一次；存檔一直失敗的那則通知要記 id，存成功後收掉 */
+  const metaFullWarned = useRef(false);
+  const saveFailToast = useRef(null);
   /* 訂單 state 是 immutable 更新：參照沒變＝內容沒變。存檔時先比參照，
      省掉三平台 5,400 筆訂單重新 groupOrdersByMonth＋逐月 JSON.stringify
      （只改一個淨利目標也會跑一次，主執行緒約 20–40ms） */
@@ -6888,18 +9421,21 @@ function ProfitCenter() {
   /* toast：帶動作（復原）的通知給較長的 10 秒，時間到一樣自動消失 */
   const toast = useCallback((msg, opts = {}) => {
     const id = ++toastIdRef.current;
-    const { type = "info", action, actionLabel } = opts;
+    const { type = "info", action, actionLabel, sticky } = opts;
     const duration = opts.duration ?? (action ? 10000 : 3500);
     setToasts((p) => [
       ...p,
-      { id, msg, type, duration, action, actionLabel, removing: false },
+      { id, msg, type, duration, action, actionLabel, sticky, removing: false },
     ]);
+    /* sticky：不自動消失，等使用者關掉或程式用 id 收掉（存檔失敗用） */
+    if (sticky) return id;
     setTimeout(() => {
       setToasts((p) =>
         p.map((t) => (t.id === id ? { ...t, removing: true } : t))
       );
       setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), 350);
     }, duration);
+    return id;
   }, []);
   const removeToast = useCallback((id) => {
     setToasts((p) =>
@@ -6932,20 +9468,23 @@ function ProfitCenter() {
       window.removeEventListener("offline", off);
     };
   }, []);
-  const guardWrite = useCallback(() => {
-    if (listenerDead.current) {
-      toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" });
+  const syncRef = useRef(sync);
+  useEffect(() => {
+    syncRef.current = sync;
+  }, [sync]);
+  const guardWrite = useCallback(
+    (what) => {
+      const dead = listenerDead.current;
+      if (cReadyRef.current && !dead) return true;
+      const bad = dead || (onlineRef.current && syncRef.current === "error");
+      toast(syncMsg(dead, syncRef.current, onlineRef.current, what), {
+        type: bad ? "error" : "warning",
+        duration: 6000,
+      });
       return false;
-    }
-    if (cReadyRef.current) return true;
-    toast(
-      onlineRef.current
-        ? "雲端同步中，請等右上角同步燈變綠再操作"
-        : "目前離線，連上網路後再操作",
-      { type: "warning" }
-    );
-    return false;
-  }, [toast]);
+    },
+    [toast]
+  );
 
   /* localStorage 寫入失敗（容量滿）時提醒一次，避免無聲遺失本地快取 */
   const storageWarned = useRef(false);
@@ -7062,6 +9601,7 @@ function ProfitCenter() {
       fRef.current._spMonthlyColl = collection(db, SP_MONTHLY_COLL);
       fRef.current._posMonthlyColl = collection(db, POS_MONTHLY_COLL);
       setSync("connecting");
+      let retry = null;
       const un = onAuthStateChanged(auth, async (u) => {
         try {
           if (!u) {
@@ -7072,9 +9612,21 @@ function ProfitCenter() {
         } catch (e) {
           console.error("[Auth Error]", e);
           setSync("error");
+          /* 登入失敗過 30 秒再試一次就好，一直試會被擋更久 */
+          if (!retry)
+            retry = setTimeout(() => {
+              setSync("connecting");
+              signInAnonymously(auth).catch((err) => {
+                console.error("[Auth Error]", err);
+                setSync("error");
+              });
+            }, 30000);
         }
       });
-      return () => un();
+      return () => {
+        clearTimeout(retry);
+        un();
+      };
     } catch (e) {
       console.error("[Firebase Init Error]", e);
       setSync("error");
@@ -7188,9 +9740,9 @@ function ProfitCenter() {
     };
     /* 監聽器收到終止型錯誤＝這台已經收不到雲端的改動：燈號轉紅、不再往雲端寫，
        免得拿本機舊快取覆蓋雲端（2026-09-23 盤查 F12） */
-    const listenerDied = (label) => {
+    const listenerDied = (label, msg) => {
       if (!listenerDead.current)
-        toast(`雲端讀取中斷（${label}），請重新整理頁面；在那之前的修改不會寫回雲端`, {
+        toast(msg || `雲端讀取中斷（${label}），請重新整理頁面；在那之前的修改不會寫回雲端`, {
           type: "error",
           duration: 12000,
         });
@@ -7207,26 +9759,63 @@ function ProfitCenter() {
         if (snap.metadata?.fromCache && !firstLoads.current.meta) return;
         try {
           const metaData = parseMeta(snap);
+          /* 開頁時雲端有設定檔、內容卻讀不出來：不能當成「雲端沒有」，否則約一秒後就拿這台的
+             （新裝置是空白的）蓋掉整個成本庫。開頁之後才壞的不擋，這台的完整版會把它存回去 */
+          if (
+            snap.exists() &&
+            !firstLoads.current.meta &&
+            (!metaData || typeof metaData !== "object" || Array.isArray(metaData))
+          ) {
+            listenerDied("設定", "雲端的設定讀不進來，先不存也不覆蓋（雲端資料還在），請找 Claude 處理");
+            markFirst("meta");
+            return;
+          }
           const core = metaCoreOf(metaData);
           /* 自己還沒被 server 確認的寫入（hasPendingWrites）不套用：lastMetaCore 改成
              「寫成功才推進」之後，這裡不擋會把自己 in-flight 的內容當成別台的改動重套 */
           const own = !!snap.metadata?.hasPendingWrites;
           if (metaData && !own && core !== lastMetaCore.current) {
             lastMetaCore.current = core;
-            if (metaData.slFp) setSlFp(fpWithDefaults(DEFAULT_FP_SL, metaData.slFp));
-            if (metaData.spFp) setSpFp(fpWithDefaults(DEFAULT_FP_SP, metaData.spFp));
-            if (metaData.slCosts) setSlCosts(metaData.slCosts);
-            if (metaData.spCosts) setSpCosts(metaData.spCosts);
-            if (metaData.commissions) setCommissions(metaData.commissions);
-            if (metaData.components) setComponents(metaData.components);
-            if (metaData.slRecipes) setSlRecipes(metaData.slRecipes);
-            if (metaData.spRecipes) setSpRecipes(metaData.spRecipes);
-            if (metaData.posCosts) setPosCosts(metaData.posCosts);
-            if (metaData.posRecipes) setPosRecipes(metaData.posRecipes);
-            if (metaData.posRatios) setPosRatios(metaData.posRatios);
-            /* 空陣列＝合法設定（全部不計入），照樣套用才會兩台一致 */
-            if (Array.isArray(metaData.posIncluded))
-              setPosIncluded(metaData.posIncluded);
+            /* 逐鍵合併，不整包取代：這台剛改、還沒存出去（0.9 秒內）的那一格，
+               以前會被別台剛好送到的設定蓋回舊值，而且沒有提示 */
+            const base = metaBase.current || {};
+            const now = {
+              ...metaData,
+              slFp: metaData.slFp && fpWithDefaults(DEFAULT_FP_SL, metaData.slFp),
+              spFp: metaData.spFp && fpWithDefaults(DEFAULT_FP_SP, metaData.spFp),
+              /* 空陣列＝合法設定（全部不計入），照樣套用才會兩台一致 */
+              posIncluded: Array.isArray(metaData.posIncluded) ? metaData.posIncluded : null,
+            };
+            metaBase.current = now;
+            /* 自己剛存的內容繞回來不算「別台」，不提示；同一次更新只提示一次 */
+            let told = metaData.updatedBy === meta.current.clientId;
+            const onHit = () => {
+              if (told) return;
+              told = true;
+              setTimeout(
+                () =>
+                  toast("另一台剛改了同一格設定，先留你這台改的，請核對一次", {
+                    type: "warning",
+                    duration: 8000,
+                  }),
+                0
+              );
+            };
+            const put = (setter, k) => {
+              if (now[k]) setter((mine) => mergeMeta(base[k], mine, now[k], onHit));
+            };
+            put(setSlFp, "slFp");
+            put(setSpFp, "spFp");
+            put(setSlCosts, "slCosts");
+            put(setSpCosts, "spCosts");
+            put(setCommissions, "commissions");
+            put(setComponents, "components");
+            put(setSlRecipes, "slRecipes");
+            put(setSpRecipes, "spRecipes");
+            put(setPosCosts, "posCosts");
+            put(setPosRecipes, "posRecipes");
+            put(setPosRatios, "posRatios");
+            put(setPosIncluded, "posIncluded");
             setLastSyncAt(Date.now());
           }
           markFirst("meta");
@@ -7364,9 +9953,17 @@ function ProfitCenter() {
                     return;
                   }
                   /* 兩邊都變且不同：訂單級合併，本機改過的訂單優先；
-                     hash 停在舊值 → 下次存檔會把合併結果寫出去 */
+                     hash 停在舊值 → 下次存檔會把合併結果寫出去。
+                     「改過」逐張跟上次同步的內容比：沒改過的用雲端版（以前整個月都用本機的，
+                     別台剛更新的別張單會被蓋回舊版）；刪除也照同一條規則 */
                   conflicts++;
-                  Object.assign(merged, cloudMo, localMo);
+                  const baseMo = parseMo(oldHash) || {};
+                  const mine = localMo || {};
+                  const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+                  new Set([...Object.keys(cloudMo), ...Object.keys(mine)]).forEach((id) => {
+                    const v = same(mine[id], baseMo[id]) ? cloudMo[id] : mine[id];
+                    if (v !== undefined) merged[id] = v;
+                  });
                   if (oldHash !== undefined) newHash[ym] = oldHash;
                 });
                 hashesRef.current = newHash;
@@ -7481,11 +10078,18 @@ function ProfitCenter() {
            且燈會變綠（2026-09-04 delta 審查 3/3） */
         const core = metaCoreOf(metaPl);
         if (core !== lastMetaCore.current) {
+          const payloadJson = JSON.stringify(metaPl);
+          /* 成本、配方、參數全在同一份文件，雲端上限 1 MiB，滿了整份都存不進去：八成就先講 */
+          const pct = Math.round((new Blob([payloadJson]).size / 1048576) * 100);
+          if (pct >= 80 && !metaFullWarned.current) {
+            metaFullWarned.current = true;
+            toast(`成本設定已用 ${pct}%，請找 Claude 處理`, { type: "warning", duration: 12000 });
+          }
           writes.push(
             setDoc(
               cDoc.current,
               {
-                payloadJson: JSON.stringify(metaPl),
+                payloadJson,
                 updatedAtMs: ms,
                 updatedBy: metaPl.updatedBy,
                 splitByMonth: true,
@@ -7494,6 +10098,7 @@ function ProfitCenter() {
               { merge: true }
             ).then(() => {
               lastMetaCore.current = core;
+              metaBase.current = metaPl;
             })
           );
         }
@@ -7541,8 +10146,16 @@ function ProfitCenter() {
           "pos"
         );
 
+        const clearFail = () => {
+          saveRetry.current = 0;
+          if (!saveFailToast.current) return;
+          removeToast(saveFailToast.current);
+          saveFailToast.current = null;
+        };
         if (!writes.length) {
           onSuccess.forEach((f) => f());
+          /* 改回原本的數字＝跟雲端一樣，「還沒存到」那則通知也要收掉 */
+          if (!listenerDead.current && inFlight.current === 0) clearFail();
           /* 前一輪還在寫（inFlight>0）就維持「儲存中」，由那一輪完成時轉綠 */
           setSync(
             listenerDead.current ? "error" : inFlight.current > 0 ? "saving" : "synced"
@@ -7559,7 +10172,7 @@ function ProfitCenter() {
           inFlight.current -= 1;
         }
         onSuccess.forEach((f) => f());
-        saveRetry.current = 0;
+        clearFail();
         setLastSyncAt(Date.now());
         if (listenerDead.current) setSync("error");
         else if (inFlight.current === 0 && !sTimer.current) setSync("synced");
@@ -7571,6 +10184,19 @@ function ProfitCenter() {
         if (saveRetry.current < 2) {
           saveRetry.current += 1;
           setTimeout(() => setSaveTick((t) => t + 1), 5000);
+        } else {
+          /* 自動重試也失敗：講清楚還沒存到，給一顆鈕再存（次數歸零，按下去又有三次機會） */
+          if (saveFailToast.current) removeToast(saveFailToast.current);
+          saveFailToast.current = toast("剛剛的修改還沒存到雲端，先不要關這一頁", {
+            type: "error",
+            sticky: true,
+            actionLabel: "再存一次",
+            action: () => {
+              saveFailToast.current = null;
+              saveRetry.current = 0;
+              setSaveTick((t) => t + 1);
+            },
+          });
         }
       }
     }, 900);
@@ -7597,14 +10223,12 @@ function ProfitCenter() {
     posIncluded,
     aReady,
     cReady,
+    toast,
+    removeToast,
   ]);
 
   /* 還有沒寫出去的改動（timer 待跑／儲存中／失敗）時關分頁要攔：以前 900ms 內
      關掉分頁＝雲端沒收到、重開又被首載快照蓋回去，燈卻一直顯示已同步 */
-  const syncRef = useRef(sync);
-  useEffect(() => {
-    syncRef.current = sync;
-  }, [sync]);
   useEffect(() => {
     const h = (e) => {
       const s = syncRef.current;
@@ -7625,14 +10249,34 @@ function ProfitCenter() {
 
   /* 匯入時的缺欄警告：平台改欄名時，缺席的金額欄會被靜默當 0，
      報表照樣說「已匯入 N 筆」。這支把缺席的關鍵欄一次講清楚 */
-  const warnMissingCols = (pairs, hdrs) => {
+  const warnMissingCols = (pairs, hdrs, name = "報表") => {
     const miss = pairs.filter(([, i]) => i === undefined || i === -1).map(([n]) => n);
-    if (!miss.length) return;
+    if (!miss.length) return [];
     console.warn("[匯入] 缺少關鍵欄位", miss, "實際檔頭：", hdrs);
     toast(
-      `⚠ 這份報表缺少關鍵欄位：${miss.join("、")}——相關金額會以 0 計算，數字會失真。請確認匯出時有勾這些欄位`,
+      `⚠ 這份${name}缺少關鍵欄位：${miss.join("、")}——相關數字會失真。請確認匯出時有勾這些欄位`,
       { type: "warning", duration: 12000 }
     );
+    return [{ w: true, t: `${name}缺少欄位：${miss.join("、")}，相關數字會失真，請重新匯出再匯一次` }];
+  };
+
+  /* 這一批匯入（可能好幾份檔）每個平台記一份：動到哪些單、合併前的樣子、要講的事。
+     三個解析函式只負責填，等全部合併完、畫面更新後才一次整理成「上次匯入」（見 impDone 那支 effect）。
+     合併寫在 functional updater 裡，可能會重跑，所以一律用 Set 收 */
+  const impBatch = useRef({ recs: {}, half: null });
+  const impRec = (pf) => {
+    const { recs } = impBatch.current;
+    if (!recs[pf])
+      recs[pf] = {
+        ids: new Set(),
+        stale: new Set(),
+        part: new Set(),
+        dates: [],
+        last: "",
+        prev: null,
+        late: [],
+      };
+    return recs[pf];
   };
 
   /* ─── Shopline CSV/XLSX Parser ─────────────────────────────── */
@@ -7681,16 +10325,18 @@ function ProfitCenter() {
       returnId: idx("退貨單編號"),
     };
 
-    if (im.orderId === -1 || im.date === -1) {
-      toast("找不到必要欄位（訂單號碼／訂單日期），請確認是官網（SHOPLINE）的訂單報表", {
+    /* 檔頭指紋：官網報表一定有「送貨方式」或「購物車編號」；門市 POS 訂單明細沒有、
+       蝦皮有「商品ID」——丟錯分頁不能靜默當官網單套費率。要排在「找不到必要欄位」前面：
+       蝦皮報表沒有「訂單號碼」欄，排後面這句永遠輪不到（匯入時會先看檔頭分流，這裡是第二道） */
+    if (idx("商品ID") > -1) {
+      toast("這份是蝦皮報表（有「商品ID」欄），請切到蝦皮分頁再匯入", {
         type: "error",
+        duration: 8000,
       });
       return;
     }
-    /* 檔頭指紋：官網報表一定有「送貨方式」或「購物車編號」；門市 POS 訂單明細沒有、
-       蝦皮有「商品ID」——丟錯分頁不能靜默當官網單套費率 */
-    if (idx("商品ID") > -1) {
-      toast("這份是蝦皮報表（有「商品ID」欄），請切到蝦皮分頁再匯入", {
+    if (im.orderId === -1 || im.date === -1) {
+      toast("找不到必要欄位（訂單號碼／訂單日期），請確認是官網（SHOPLINE）的訂單報表", {
         type: "error",
         duration: 8000,
       });
@@ -7704,14 +10350,19 @@ function ProfitCenter() {
       return;
     }
     /* 金額關鍵欄缺席只會靜默當 0（營收 0、成本照扣＝整批顯示虧損），必須講出來 */
-    warnMissingCols(
+    const colNotes = warnMissingCols(
       [
         ["訂單狀態", im.status],
         ["付款總金額／訂單合計", im.paidTotal > -1 ? im.paidTotal : im.total],
         ["商品結帳價／商品原價", im.unitPrice],
         ["數量", im.qty],
+        /* 退款、免稅、贈品靠這三欄判斷，少了不會報錯、只會算錯 */
+        ["已退款金額", im.refunded],
+        ["發票狀態", im.invoiceStatus],
+        ["商品類型", im.prodType],
       ],
-      hdrs
+      hdrs,
+      "官網報表"
     );
 
     const newOrders = {};
@@ -7802,8 +10453,10 @@ function ProfitCenter() {
 
       const costKey = `${prodName}_${option}`.trim();
 
-      /* 逐列分攤：全單折扣＋購物金＋點數（報表已按商品行攤好），商品表營收要扣掉才對得上訂單營收 */
+      /* 逐列分攤：商品折扣（任選幾件幾折）＋全單折扣＋購物金＋點數（報表已按商品行攤好），
+         商品表營收要扣掉才對得上訂單營收。以前漏了商品折扣，打折的那支茶毛利會偏高（2026-12-23） */
       const share =
+        numOrZero(im.itemDiscount > -1 ? row[im.itemDiscount] : 0) +
         numOrZero(im.orderShare > -1 ? row[im.orderShare] : 0) +
         numOrZero(im.creditShare > -1 ? row[im.creditShare] : 0) +
         numOrZero(im.pointShare > -1 ? row[im.pointShare] : 0);
@@ -7820,31 +10473,9 @@ function ProfitCenter() {
       });
     }
 
-    /* 預掃部分重匯數量（供匯入提示用；實際判斷在 functional updater 內以最新狀態為準） */
-    let partialKept = 0;
-    {
-      const idxPre = {};
-      Object.entries(slOrders).forEach(([sk, o]) =>
-        (o.memberIds || [o.orderId]).forEach((id) => {
-          idxPre[id] = sk;
-        })
-      );
-      Object.values(newOrders).forEach((order) => {
-        let sk = null;
-        for (const id of order._orderIds)
-          if (idxPre[id]) {
-            sk = idxPre[id];
-            break;
-          }
-        const old = sk ? slOrders[sk] : null;
-        if (
-          old?.memberIds &&
-          old.memberIds.some((id) => !order._orderIds.includes(id))
-        )
-          partialKept++;
-      });
-    }
+    const rec = impRec("shopline");
     setSlOrders((p) => {
+      if (!rec.prev) rec.prev = p;
       const merged = { ...p };
       /* 成員單號索引：同一購物車的任何一張單號都指回同一筆儲存紀錄，
          避免之後的部分報表（只含 cart 內另一張單）被誤判為新訂單而重複入帳 */
@@ -7864,12 +10495,19 @@ function ProfitCenter() {
           }
         }
         const old = merged[sk];
+        rec.ids.add(sk);
         /* 部分重匯防護：本次檔案缺了該購物車既有成員單號時，
            整筆覆蓋會讓缺席成員的營收靜默消失——保留舊合併紀錄不動 */
         if (
           old?.memberIds &&
           old.memberIds.some((id) => !_orderIds.includes(id))
         ) {
+          rec.part.add(sk);
+          return;
+        }
+        /* 選到之前下載的舊檔：已取消、已完成的單不能退回「處理中」，留手上這張 */
+        if (old && isStaleRow(old, clean)) {
+          rec.stale.add(sk);
           return;
         }
         /* 吸收同購物車先前被分開儲存的舊紀錄（歷史資料時期產生），
@@ -7892,15 +10530,7 @@ function ProfitCenter() {
       });
       return merged;
     });
-    const dates = Object.values(newOrders)
-      .map((o) => String(o.date))
-      .filter(Boolean)
-      .sort()
-      .reverse();
-    if (dates.length) {
-      setSY(dates[0].substring(0, 4));
-      setSM(dates[0].substring(5, 7));
-    }
+    Object.values(newOrders).forEach((o) => rec.dates.push(String(o.date)));
     /* 比不到費率表的送貨／付款方式：不再無聲套預設，匯入時點名一次（明細列也會標 ⚠） */
     const unkDlv = new Set();
     const unkPay = new Set();
@@ -7924,34 +10554,29 @@ function ProfitCenter() {
         !(numOrZero(o.shippingIncome) > 0) &&
         !String(o.status || "").includes("取消")
     ).length;
-    const unkMsg =
-      (intlFree
-        ? `；⚠ ${intlFree} 筆海外免運單運費成本記 0（實際有付運費，淨利會偏高）`
-        : "") +
-      (noDateSl
-        ? `；⚠ ${noDateSl} 筆訂單日期讀不到（暫歸 1970-01），請確認匯出時有勾「訂單日期」`
-        : "") +
-      (unkDlv.size
-        ? `；⚠ ${unkDlv.size} 種送貨方式比不到運費表（${[...unkDlv].join("、")}），暫套預設 ${SL_SHIP_FALLBACK} 元`
-        : "") +
-      (unkPay.size
-        ? `；⚠ ${unkPay.size} 種付款方式比不到費率表（${[...unkPay].join("、")}），暫套 2.2%`
-        : "");
-    toast(
-      /* count 是購物車數；訂單數＝各購物車的 _orderIds 總和（多半相等，同購物車拆單時才差） */
-      `已匯入 ${Object.values(newOrders).reduce(
-        (a, o) => a + (o._orderIds?.length || 1),
-        0
-      )} 筆官網訂單` +
-        (partialKept > 0
-          ? `（${partialKept} 筆購物車部分重匯，已保留原合併紀錄——如需更正請重匯含完整購物車的報表）`
-          : "") +
-        unkMsg,
-      {
-        type: unkMsg ? "warning" : "success",
-        duration: unkMsg || partialKept > 0 ? 10000 : 3500,
-      }
-    );
+    /* 合併完才回答（rec.part 在 updater 裡收） */
+    rec.late.push(() => [
+      ...colNotes,
+      noDateSl && {
+        w: true,
+        t: `${noDateSl} 張讀不到訂單日期（暫歸 1970-01），請確認匯出時有勾「訂單日期」`,
+      },
+      unkDlv.size && {
+        w: true,
+        t: `送貨方式「${[...unkDlv].join("、")}」不在運費表，運費成本先用 ${SL_SHIP_FALLBACK} 元算`,
+      },
+      unkPay.size && {
+        w: true,
+        t: `付款方式「${[...unkPay].join("、")}」不在費率表，手續費先用 2.2% 算`,
+      },
+      intlFree && {
+        w: true,
+        t: `${intlFree} 張海外免運單的運費成本記 0，實際有付運費，淨利會偏高`,
+      },
+      rec.part.size && {
+        t: `${rec.part.size} 筆合併結帳的單，這份報表只有其中幾張，先留原本的；要更正請匯日期完整的報表`,
+      },
+    ]);
   };
 
   /* ─── Shopee CSV/XLSX Parser ────────────────────────────────── */
@@ -7993,11 +10618,7 @@ function ProfitCenter() {
       retQty: idx("退貨數量"),
     };
 
-    if (im.orderId === -1 || im.date === -1) {
-      toast("找不到必要欄位，請確認是蝦皮標準報表", { type: "error" });
-      return;
-    }
-    /* 檔頭指紋：官網／門市報表丟到蝦皮分頁要擋下來 */
+    /* 檔頭指紋：官網／門市報表丟到蝦皮分頁要擋下來（排在「找不到必要欄位」前面才輪得到） */
     if (idx("購物車編號") > -1 || idx("送貨方式") > -1) {
       toast("這份是官網報表（有「送貨方式／購物車編號」欄），請切到官網分頁再匯入", {
         type: "error",
@@ -8006,7 +10627,14 @@ function ProfitCenter() {
       return;
     }
     if (idx("交易號碼") > -1) {
-      toast("這份是門市交易明細（有「交易號碼」欄），請切到門市分頁再匯入", {
+      toast("這份是門市報表（有「交易號碼」欄），請切到門市分頁再匯入", {
+        type: "error",
+        duration: 8000,
+      });
+      return;
+    }
+    if (im.orderId === -1 || im.date === -1) {
+      toast("找不到必要欄位（訂單編號／訂單成立日期），請確認是蝦皮的訂單報表", {
         type: "error",
         duration: 8000,
       });
@@ -8014,17 +10642,18 @@ function ProfitCenter() {
     }
     /* 金額關鍵欄缺席＝算出來的錢一定錯（手續費少扣＝淨利虛高、退款狀態讀不到＝
        退款單全算營收），但程式只會靜默當 0。只警告這幾欄，避免警報疲勞 */
-    warnMissingCols([
+    const colNotes = warnMissingCols([
       ["訂單狀態", im.status],
       ["退貨 / 退款狀態", im.refundStatus],
       ["商品總價", im.grossPrice],
       ["成交手續費", im.txFee],
       ["金流與系統處理費", im.paymentFee],
       ["數量", im.qty],
-    ], hdrs);
+    ], hdrs, "蝦皮報表");
 
     const newOrders = {};
-    let count = 0;
+    const rec = impRec("shopee");
+    rec.late.push(() => colNotes);
 
     for (let i = 1; i < parsed.length; i++) {
       const row = parsed[i];
@@ -8032,6 +10661,9 @@ function ProfitCenter() {
       const orderId = safeText(row[im.orderId]);
       if (!orderId) continue;
       const date = normDate(row[im.date]);
+      /* 蝦皮的下單時間有幾點幾分：月底當天匯的，看得出最後幾小時的單還沒進來 */
+      const hm = /\d{1,2}:\d{2}/.exec(safeText(row[im.date]))?.[0];
+      if (hm && `${date} ${hm}` > rec.last) rec.last = `${date} ${hm}`;
 
       if (!newOrders[orderId]) {
         const rawGross =
@@ -8062,7 +10694,6 @@ function ProfitCenter() {
             numOrZero(im.paymentFee > -1 ? row[im.paymentFee] : 0),
           items: [],
         };
-        count++;
       }
 
       newOrders[orderId].items.push({
@@ -8082,23 +10713,22 @@ function ProfitCenter() {
     }
 
     setSpOrders((p) => {
+      if (!rec.prev) rec.prev = p;
       const merged = { ...p };
       Object.values(newOrders).forEach((order) => {
+        const old = merged[order.orderId];
+        rec.ids.add(order.orderId);
+        /* 選到之前下載的舊檔：已取消、已完成的單不能退回「運送中」，留手上這張 */
+        if (old && isStaleRow(old, order)) {
+          rec.stale.add(order.orderId);
+          return;
+        }
         /* 重匯同單：保留既有快照，避免鎖定的歷史參數被靜默清除 */
-        merged[order.orderId] = withOldSnapshot(merged[order.orderId], order);
+        merged[order.orderId] = withOldSnapshot(old, order);
       });
       return merged;
     });
-    const dates = Object.values(newOrders)
-      .map((o) => String(o.date))
-      .filter(Boolean)
-      .sort()
-      .reverse();
-    if (dates.length) {
-      setSY(dates[0].substring(0, 4));
-      setSM(dates[0].substring(5, 7));
-    }
-    toast(`已匯入 ${count} 筆蝦皮訂單`, { type: "success" });
+    Object.values(newOrders).forEach((o) => rec.dates.push(String(o.date)));
   };
 
   /* ─── 門市 POS 解析（交易明細＋POS訂單明細，兩份 join） ────── */
@@ -8162,27 +10792,66 @@ function ProfitCenter() {
     }
     /* 暫存區跨分頁切換保留（切去官網看一眼再回來不會丟檔），但超過 30 分鐘的半份暫存視為過期：
        避免隔天拿新匯出的一份去跟舊的一份 join */
-    const STAGE_TTL = 30 * 60 * 1000;
+    const kind = isTrans ? "trans" : "orders";
     const otherKey = isTrans ? "orders" : "trans";
     const other = posStage.current[otherKey];
-    if (other && Date.now() - (other.at || 0) > STAGE_TTL) {
+    if (other && Date.now() - (other.at || 0) > POS_STAGE_TTL) {
       posStage.current[otherKey] = null;
       toast(
-        `先前暫存的${isTrans ? "POS訂單明細" : "交易明細"}已超過 30 分鐘，已捨棄——請重新拖入兩份`,
+        `先前收到的${POS_FILE[otherKey]}放超過 30 分鐘，已取消，請兩份一起再放一次`,
         { type: "warning", duration: 7000 }
       );
     }
-    posStage.current[isTrans ? "trans" : "orders"] = { rows, idx, at: Date.now() };
+    /* 門市少欄位以前完全不講：發票判定全變未開、數量全變 1 都看不出來 */
+    const colNotes = warnMissingCols(
+      isTrans
+        ? [
+            ["交易類別", idx.txType],
+            ["訂單狀態", idx.status],
+            ["付款方式", idx.payMethod],
+            ["訂單合計", idx.total],
+            ["交易備註", idx.remark],
+            ["統一編號", idx.taxId],
+            ["發票號碼", idx.invoiceNo],
+          ]
+        : [
+            ["訂單合計", idx.total],
+            ["訂單狀態", idx.status],
+            ["選項", idx.option],
+            ["商品結帳價", idx.price],
+            ["數量", idx.qty],
+          ],
+      rows[0],
+      `門市${POS_FILE[kind]}`
+    );
+    const again = !!posStage.current[kind];
+    const days = rows
+      .slice(1)
+      .map((r) => normDate(safeText(r?.[isTrans ? idx.txDate : idx.orderDate])))
+      .filter((d) => !d.startsWith("1970"))
+      .sort();
+    posStage.current[kind] = { rows, idx, at: Date.now(), days, colNotes };
     const have = posStage.current;
     if (!have.trans || !have.orders) {
-      toast(
-        `已讀取${isTrans ? "交易明細" : "POS訂單明細"}（暫存 30 分鐘），請再拖入另一份${
-          isTrans ? "POS訂單明細" : "交易明細"
-        }`,
-        { type: "info", duration: 6000 }
-      );
+      /* 只到一份：狀態留在匯入框上（以前只有一則 6 秒的通知，之後看不出還在等） */
+      setPosWait({ kind, at: Date.now(), range: mdRange(days) });
+      impBatch.current.half = `${
+        again ? `這份也是門市${POS_FILE[kind]}，已換成新的` : `已收到門市${POS_FILE[kind]}`
+      }，還差${POS_FILE[otherKey]}`;
       return;
     }
+    /* 沒有同一張單、日期也完全錯開＝兩份不是同一段期間：留這次放的，繼續等另一份 */
+    const [a, b] = [posFileInfo(have.trans.rows), posFileInfo(have.orders.rows)];
+    const [p, q] = [have.trans.days, have.orders.days];
+    const apart = p.length > 0 && q.length > 0 && (p[p.length - 1] < q[0] || q[q.length - 1] < p[0]);
+    if (apart && ![...a.ids].some((id) => b.ids.has(id))) {
+      posStage.current = { trans: null, orders: null, [kind]: have[kind] };
+      setPosWait({ kind, at: Date.now(), range: mdRange(days) });
+      impBatch.current.half = `這份跟先前那份${POS_FILE[otherKey]}不是同一段日期，先留這份，還差${POS_FILE[otherKey]}`;
+      return;
+    }
+    setPosWait(null);
+    impBatch.current.half = null;
 
     /* 1) 交易明細 → 每張訂單的通路/發票/備註（結清為主、退貨標記） */
     const tIdx = have.trans.idx;
@@ -8217,6 +10886,9 @@ function ProfitCenter() {
            正的整單總額，拿它當退款額會讓部分退貨一律被判成全額退款（2026-09-23 盤查 F10）。
            缺「交易金額」欄時才退回訂單合計，並在匯入完點名 */
         rec.refunded = true;
+        /* 還沒收款就取消的預訂單，退貨列金額是 0、狀態「已取消」：不讀狀態會被當成退 0 元，
+           整張營收一直留在帳上 */
+        if (safeText(r[tIdx.status]).includes("取消")) rec.cancelled = true;
         if (tIdx.txAmt === undefined) refundNoTxAmt = true;
         const amt = Math.abs(
           numOrZero(r[tIdx.txAmt !== undefined ? tIdx.txAmt : tIdx.total])
@@ -8328,8 +11000,8 @@ function ProfitCenter() {
          （成本仍以全部商品計，明細裡會標示供人工複核） */
       const grossTotal = b?.revenue || h.total || 0;
       const netTotal = grossTotal - (h.refundAmt || 0);
-      const fullRefund = h.refunded && netTotal <= 0;
-      const partialRefund = h.refunded && netTotal > 0;
+      const fullRefund = h.refunded && (netTotal <= 0 || !!h.cancelled);
+      const partialRefund = h.refunded && !fullRefund;
       const st = `${b?.status || h.status}${
         fullRefund ? " 已退款" : partialRefund ? " 含部分退貨" : ""
       }`;
@@ -8350,6 +11022,7 @@ function ProfitCenter() {
         refunds: h.refunds,
         /* 退款前的整單金額：merge 時要跟舊單的退款合併重算（存檔前會刪掉） */
         _gross: grossTotal,
+        _cancelled: !!h.cancelled,
         items: b ? b.items : [],
       };
     });
@@ -8363,7 +11036,7 @@ function ProfitCenter() {
     Object.values(newOrders).forEach((o) =>
       o.items.forEach((it) => {
         if (posRecipes[it.key] || autoR[it.key]) return;
-        const lines = buildPosRecipe(it.name, it.option, components);
+        const lines = posAutoRecipe(it, components, slRecipes, posCosts);
         if (lines && lines.length) autoR[it.key] = lines;
         else if (!unmatched.includes(it.key)) unmatched.push(it.key);
       })
@@ -8394,12 +11067,24 @@ function ProfitCenter() {
       return { refunds, refundAmt };
     };
     const stripRef = (st) => String(st || "").replace(/ (已退款|含部分退貨)$/, "");
+    const rec = impRec("pos");
     setPosOrders((p) => {
+      if (!rec.prev) rec.prev = p;
       const merged = { ...p };
       Object.values(newOrders).forEach((o0) => {
-        const { _gross, ...o1 } = o0;
+        const { _gross, _cancelled, ...o1 } = o0;
         let o = o1;
         const old = merged[o.orderId];
+        rec.ids.add(o.orderId);
+        /* 整張取消：這次的退貨列寫「已取消」，或先前就記過「沒收款就取消」（退款額 0）。
+           後者再匯到較舊、還沒有退貨列的報表時也不能活回來 */
+        const wasDead =
+          !_cancelled &&
+          !!old &&
+          /取消| 已退款$/.test(String(old.status || "")) &&
+          !(Number(old.refundAmt) > 0) &&
+          !String(o.status || "").includes("取消");
+        const dead = _cancelled || wasDead;
         if (refundOnlyIds.has(o.orderId) && old) {
           /* 舊單已入帳、本次只看到退貨：以舊營收重算淨額，日期／明細／通路全部沿用舊單 */
           /* 已全額退的單存的是退款前總額（跟一般路徑同口徑），不可再加一次退款額
@@ -8409,13 +11094,15 @@ function ProfitCenter() {
             ? Number(old.revenue) || 0
             : (Number(old.revenue) || 0) + (Number(old.refundAmt) || 0);
           const { refunds, refundAmt } = mergeRefunds(old, o);
-          const net = gross - refundAmt;
+          const net = dead ? 0 : gross - refundAmt;
           merged[o.orderId] = {
             ...old,
             refunds,
             refundAmt,
             revenue: net > 0 ? net : gross,
-            status: `${stripRef(old.status)}${net <= 0 ? " 已退款" : " 含部分退貨"}`,
+            status: `${_cancelled ? "已取消" : stripRef(old.status)}${
+              net <= 0 ? " 已退款" : " 含部分退貨"
+            }`,
           };
           if (net > 0) partialIds.add(o.orderId);
           else partialIds.delete(o.orderId);
@@ -8423,17 +11110,22 @@ function ProfitCenter() {
         }
         /* 舊單記過退貨、或這次有退貨：跟舊單的退款合併後重算淨額（這次窗口只看到結清列時，
            舊的退款也不會被洗掉） */
-        if (old && (o.refundAmt > 0 || (old.refunds && Object.keys(old.refunds).length))) {
+        if (
+          old &&
+          (dead || o.refundAmt > 0 || (old.refunds && Object.keys(old.refunds).length))
+        ) {
           const { refunds, refundAmt } = mergeRefunds(old, o);
-          if (refundAmt > 0) {
+          if (refundAmt > 0 || dead) {
             const gross = _gross || o.revenue || 0;
-            const net = gross - refundAmt;
+            const net = dead ? 0 : gross - refundAmt;
             o = {
               ...o,
               refunds,
               refundAmt,
               revenue: net > 0 ? net : gross,
-              status: `${stripRef(o.status)}${net <= 0 ? " 已退款" : " 含部分退貨"}`,
+              status: wasDead
+                ? `${stripRef(old.status)} 已退款`
+                : `${stripRef(o.status)}${net <= 0 ? " 已退款" : " 含部分退貨"}`,
             };
           }
         }
@@ -8467,6 +11159,41 @@ function ProfitCenter() {
           });
           next = { ...next, channel: old.channel, hasInvoice: inv2.has, invoiceSrc: inv2.src };
         }
+        /* 選到之前下載的舊檔（官網、蝦皮同一套）：已完成的不退回未收款，收款方式、發票、金額都留手上這張；
+           日期照上面的規則、缺的明細照補、退款取多的那次 */
+        if (
+          old &&
+          !dead &&
+          isStaleRow({ status: stripRef(old.status) }, { status: stripRef(o1.status) })
+        ) {
+          rec.stale.add(o.orderId);
+          /* 金額用手上那張自己的算：舊檔的整單金額可能是改價前的。整張退款、取消的照留 */
+          const full = impDead("pos", old);
+          const had = numOrZero(old.refundAmt);
+          const back = Math.max(had, numOrZero(next.refundAmt));
+          const gross = numOrZero(old.revenue) + (full ? 0 : had);
+          const allBack = !full && back > 0 && gross - back <= 0;
+          const keep = {
+            ...next,
+            ...old,
+            date: next.date,
+            items: old.items?.length ? old.items : next.items,
+            refunds: next.refunds,
+            refundAmt: back,
+            revenue: full || allBack ? gross : gross - back,
+            status: full
+              ? old.status
+              : stripRef(old.status) + (allBack ? " 已退款" : back > 0 ? " 含部分退貨" : ""),
+          };
+          /* 手上那張只看過結清列時沒有通路標記，舊檔的預訂列有：補上並重判發票 */
+          if ((old.channel || "retail") === "retail" && next.channel !== "retail") {
+            const inv3 = posInvoiceOf({ ...keep, channel: next.channel });
+            keep.channel = next.channel;
+            keep.hasInvoice = inv3.has;
+            keep.invoiceSrc = inv3.src;
+          }
+          next = keep;
+        }
         /* 老闆手動改過的發票判定（invoiceOverride）重匯不能被自動判定蓋掉 */
         if (old && typeof old.invoiceOverride === "boolean")
           next = {
@@ -8483,64 +11210,62 @@ function ProfitCenter() {
       return merged;
     });
 
-    const dates = Object.values(newOrders)
-      .map((o) => String(o.date))
-      .filter(Boolean)
-      .sort()
-      .reverse();
-    if (dates.length) {
-      setSY(dates[0].substring(0, 4));
-      setSM(dates[0].substring(5, 7));
-    }
+    Object.values(newOrders).forEach((o) => rec.dates.push(String(o.date)));
     posStage.current = { trans: null, orders: null };
-    const n = Object.keys(newOrders).length;
     /* 雲端先前已有明細的不算「沒對到」：合併會沿用舊明細（posSplitOrphans 說明） */
     const { kept: orphanKept, missing: orphanMissing } = posSplitOrphans(
       orphanTrans,
       posOrders,
       refundOnlyIds
     );
-    let msg = `已匯入 ${n} 筆門市訂單`;
-    if (Object.keys(autoR).length)
-      msg += `，自動對應 ${Object.keys(autoR).length} 項成本`;
-    if (unmatched.length) msg += `；${unmatched.length} 項無成本資料`;
-    if (orphanMissing.length)
-      msg += `；${orphanMissing.length} 張交易沒有對到商品明細（已先以營收入帳、不算毛利；訂單明細日期範圍往前多抓一個月再匯一次即可補齊）`;
-    if (orphanKept.length)
-      msg += `；${orphanKept.length} 張是先前匯過的預訂單、這次付款，沿用原本的商品明細（毛利照算、不用補匯）`;
-    if (orphanBuilt.length)
-      msg += `；${orphanBuilt.length} 張訂單有商品明細但對不到交易紀錄（多半尚未付款或交易明細範圍沒抓到）——未入帳，補匯較新的交易明細即可`;
-    if (refundOnlyIds.size)
-      msg += `；${refundOnlyIds.size} 張只看到退貨列的舊單已用先前入帳的營收重算淨額`;
-    if (unknownPay.size)
-      msg += `；⚠ 付款方式「${[...unknownPay].join("、")}」不在通路對照表，暫歸現場零售`;
-    if (refundNoTxAmt)
-      msg += "；⚠ 交易明細缺「交易金額」欄，退貨一律以整單金額計（部分退貨會被當成全額退）";
-    /* keptLockedMonth 在 updater 裡收，React 下一次 render 才跑，要等它跑完再讀 */
-    setTimeout(() => {
-      if (partialIds.size)
-        toast(`${partialIds.size} 筆含部分退貨已以淨額入帳`, { type: "info", duration: 8000 });
-      if (noDateIds.size)
-        toast(
-          `${noDateIds.size} 張交易沒有日期（暫歸 1970-01-01，補匯含結清列的交易明細可修正）`,
-          { type: "warning", duration: 10000 }
-        );
-      if (keptLockedMonth.size)
-        toast(
-          `${keptLockedMonth.size} 張已鎖定月份的單，這次報表的交易日落在別的月份，已保留原月份（要改認列月份請先解除該月鎖定）`,
-          { type: "warning", duration: 10000 }
-        );
-    }, 0);
-    toast(msg, {
-      type:
-        unmatched.length ||
-        orphanMissing.length ||
-        orphanBuilt.length ||
-        unknownPay.size ||
-        refundNoTxAmt
-          ? "warning"
-          : "success",
-      duration: 10000,
+    const oDays = have.orders.days || [];
+    const autoN = Object.keys(autoR).length;
+    /* 合併完才回答：partialIds、noDateIds、keptLockedMonth 都在 updater 裡收，
+       「沿用明細」那句也要看合併後還是不是有效單（整張退款的不能說毛利照算） */
+    rec.late.push((orders) => {
+      /* 訂單明細往前多抓時，上個月已經入帳的不算 */
+      const noTx = orphanBuilt.filter((id) => !orders[id]);
+      /* 同一批前面那個月的報表已經帶到明細的，也算沿用、不算缺 */
+      const got = (id) => !!orders[id]?.items?.length;
+      const keptOk = [...orphanKept, ...orphanMissing.filter(got)].filter(
+        (id) => !impDead("pos", orders[id])
+      );
+      return [
+        ...(have.trans.colNotes || []),
+        ...(have.orders.colNotes || []),
+        posMissingNote(
+          orphanMissing.filter((id) => !got(id)),
+          orders,
+          oDays[0],
+          oDays[oDays.length - 1]
+        ),
+        unknownPay.size && {
+          w: true,
+          t: `付款方式「${[...unknownPay].join("、")}」不在通路對照表，先算現場零售`,
+        },
+        refundNoTxAmt && {
+          w: true,
+          t: "交易明細缺「交易金額」欄，部分退貨會被當成整張退，請重新匯出再匯一次",
+        },
+        noDateIds.size && {
+          w: true,
+          t: `${noDateIds.size} 張交易沒有日期（暫歸 1970-01），補匯含結清那筆的交易明細就會修正`,
+        },
+        keptLockedMonth.size && {
+          w: true,
+          t: `${keptLockedMonth.size} 張已鎖定月份的單，這次報表的日期落在別的月份，先留在原本的月份；要改請先解除那個月的鎖定`,
+        },
+        noTx.length && {
+          t: `${noTx.length} 張有商品明細、沒有交易紀錄（多半還沒付款），先不入帳；之後匯較新的交易明細就會補上`,
+        },
+        keptOk.length && {
+          t: `${keptOk.length} 張是先前匯過的預訂單、這次付款，沿用原本的商品明細（毛利照算、不用補匯）`,
+        },
+        partialIds.size && {
+          t: `${partialIds.size} 張部分退貨，已扣掉退款再入帳`,
+        },
+        autoN && { t: `${autoN} 項新商品已自動配好成本` },
+      ];
     });
     if (unmatched.length)
       console.warn("[POS] 無法自動對應成本的商品：", unmatched);
@@ -8550,81 +11275,125 @@ function ProfitCenter() {
     if (orphanKept.length) console.info("[POS] join 不到、沿用雲端舊明細的交易：", orphanKept);
   };
 
-  const processFile = (f) => {
-    if (!f) return;
-    /* 雲端首載還沒到齊前匯入，會被首份快照整包覆蓋掉（toast 卻已說匯入成功）——先擋 */
-    /* 監聽器已中斷＝匯入了也存不回雲端，別跳成功（二輪複審 R2A-2） */
-    if (listenerDead.current) { toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" }); return; }
-    if (!cReady) {
-      toast(onlineRef.current ? "雲端資料還在同步中，請等右上角同步燈變綠再匯入" : "目前離線，連上網路後再匯入", {
-        type: "warning",
-        duration: 6000,
-      });
-      return;
-    }
-    const fname = f.name.toLowerCase();
-    const isX = fname.endsWith(".xlsx") || fname.endsWith(".xls");
-    if (!isX && !fname.endsWith(".csv")) {
-      toast("僅支援 CSV / XLSX / XLS 檔案", { type: "error" });
-      return;
-    }
-    const rd = new FileReader();
-    const exec = (d2, x) => {
-      if (x) {
-        const wb = window.XLSX.read(d2, { type: "array" });
-        const j = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {
-          header: 1,
-          defval: "",
-          raw: false,
+  /* 讀一份檔成「一列一列」。xls 解析器第一次用到才載，沒載到下次可以再試 */
+  const readReport = async (f) => {
+    const isX = /\.xlsx?$/i.test(f.name);
+    if (!isX && !/\.csv$/i.test(f.name)) throw new Error("只能放 CSV、XLS、XLSX 檔");
+    if (isX && typeof window.XLSX === "undefined") {
+      if (!window.__xlsxLoading) {
+        window.__xlsxLoading = new Promise((res, rej) => {
+          const s2 = document.createElement("script");
+          s2.src =
+            "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+          s2.onload = res;
+          s2.onerror = rej;
+          document.head.appendChild(s2);
         });
-        const rows = j.map((r) => r.map((c) => String(c)));
-        if (platform === "pos") processPOSParsed(rows, f.name);
-        else if (platform === "shopline") processSLParsed(rows);
-        else processSPParsed(rows);
-      } else {
-        const rows = parseCSV(d2);
-        if (platform === "pos") processPOSParsed(rows, f.name);
-        else if (platform === "shopline") processSLParsed(rows);
-        else processSPParsed(rows);
       }
-    };
-    rd.onload = (ev) => {
       try {
-        exec(ev.target.result, isX);
-      } catch (err) {
-        console.error("[Parse Error]", err);
-        toast("報表解析失敗：" + err.message, { type: "error", duration: 8000 });
+        await window.__xlsxLoading;
+      } catch {
+        window.__xlsxLoading = null;
+        throw new Error("XLSX 解析器載入失敗，請確認網路後重試");
       }
-    };
-    rd.onerror = () => toast("檔案讀取失敗，請重試", { type: "error" });
-    if (isX) {
-      if (typeof window.XLSX === "undefined") {
-        /* 門市一次丟兩份 xls：解析器只載一次，第二份排隊等 onload */
-        if (!window.__xlsxLoading) {
-          window.__xlsxLoading = new Promise((res, rej) => {
-            const s2 = document.createElement("script");
-            s2.src =
-              "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
-            s2.onload = res;
-            s2.onerror = rej;
-            document.head.appendChild(s2);
-          });
+    }
+    const data = await new Promise((res, rej) => {
+      const rd = new FileReader();
+      rd.onload = (ev) => res(ev.target.result);
+      rd.onerror = () => rej(new Error("檔案讀取失敗，請重試"));
+      if (isX) rd.readAsArrayBuffer(f);
+      else rd.readAsText(f);
+    });
+    if (!isX) return parseCSV(data);
+    const wb = window.XLSX.read(data, { type: "array" });
+    const j = window.XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {
+      header: 1,
+      defval: "",
+      raw: false,
+    });
+    return j.map((r) => r.map((c) => String(c)));
+  };
+
+  /* 匯入一批檔：一份一份照順序讀，看檔頭決定是哪個平台的（認不出才照目前那一頁），
+     全部做完才整理一次結果。再丟一批會排在後面 */
+  const impQueue = useRef(Promise.resolve());
+  const processFiles = (list) => {
+    const files = Array.from(list || []);
+    /* 雲端首載還沒到齊前匯入，會被首份快照整包覆蓋掉；監聽器已中斷的，匯了也存不回雲端——先擋 */
+    if (!files.length || !guardWrite("匯入")) return;
+    setImpBusy(true);
+    impQueue.current = impQueue.current.then(async () => {
+      const bad = (f, err) => {
+        console.error("[Parse Error]", err);
+        toast(`「${f.name}」讀不進來：${err.message}`, { type: "error", duration: 8000 });
+      };
+      const got = [];
+      for (const f of files) {
+        try {
+          const rows = await readReport(f);
+          got.push({ f, rows, pf: detectReport(rows[0]) || platform });
+        } catch (err) {
+          bad(f, err);
         }
-        window.__xlsxLoading.then(
-          () => rd.readAsArrayBuffer(f),
-          () => {
-            window.__xlsxLoading = null;
-            toast("XLSX 解析器載入失敗，請確認網路後重試", { type: "error" });
-          }
-        );
-      } else rd.readAsArrayBuffer(f);
-    } else rd.readAsText(f);
+      }
+      const run = (x) => {
+        try {
+          if (x.pf === "pos") processPOSParsed(x.rows, x.f.name);
+          else if (x.pf === "shopline") processSLParsed(x.rows);
+          else processSPParsed(x.rows);
+        } catch (err) {
+          bad(x.f, err);
+        }
+      };
+      got.filter((x) => x.pf !== "pos").forEach(run);
+      /* 門市要兩份湊一對；先前單獨放過、還在等的那一份也一起配（排最後，重疊一樣多時用這次放的） */
+      const stage = posStage.current;
+      const held = ["trans", "orders"]
+        .filter((k) => stage[k] && Date.now() - (stage[k].at || 0) <= POS_STAGE_TTL)
+        .map((k) => ({ held: k, ...posFileInfo(stage[k].rows) }));
+      const { pairs, rest } = pairPosFiles([
+        ...got.filter((x) => x.pf === "pos").map((x) => ({ ...x, ...posFileInfo(x.rows) })),
+        ...held,
+      ]);
+      /* 這一對自己配自己：先清掉留著的，不然會錯開一格 */
+      const load = (two) => {
+        posStage.current = { trans: null, orders: null };
+        const h = two.find((x) => x.held);
+        if (h) posStage.current[h.held] = stage[h.held];
+        setPosWait(null);
+        two.filter((x) => !x.held).forEach(run);
+      };
+      pairs.forEach(load);
+      /* 配成一對、真的入帳的單。還有兩成以上沒入帳的檔才需要等另一半（少數沒付款的單不用等） */
+      const done = new Set(pairs.flatMap(([o, x]) => [...o.ids].filter((id) => x.ids.has(id))));
+      const waits = (x) => [...x.ids].filter((id) => !done.has(id)).length > x.ids.size * 0.2;
+      rest
+        .filter((x) => !x.held)
+        .forEach((x) => {
+          /* 訂單明細跨兩個月、已經配給另一份交易明細：再拿來配一次（重複匯入不會重複算） */
+          const hit = (o) => [...x.ids].filter((id) => o.ids.has(id)).length;
+          const mate =
+            x.kind === "trans" &&
+            pairs.map(([o]) => o).filter(hit).sort((a, b) => hit(b) - hit(a))[0];
+          if (mate) load([mate, x]);
+          else if (!pairs.length || !x.ids.size || waits(x)) run(x);
+        });
+      /* 先前留著的那份這次沒配到：放回去繼續等，不要無聲清掉 */
+      const left = pairs.length ? rest.find((x) => x.held) : null;
+      if (left && waits(left) && !posStage.current.trans && !posStage.current.orders) {
+        const s0 = stage[left.held];
+        posStage.current = { ...posStage.current, [left.held]: s0 };
+        setPosWait({ kind: left.held, at: s0.at, range: mdRange(s0.days) });
+      }
+      const batch = impBatch.current;
+      impBatch.current = { recs: {}, half: null };
+      setImpBusy(false);
+      setImpDone(batch);
+    });
   };
 
   const handleFile = (e) => {
-    /* 門市要吃兩份 xls：一次選兩個也支援，依序解析 */
-    const fs = Array.from(e.target.files || []);
-    fs.forEach((f, i) => setTimeout(() => processFile(f), i * 60));
+    processFiles(e.target.files);
     e.target.value = "";
   };
 
@@ -8698,6 +11467,114 @@ function ProfitCenter() {
   );
   /* 計算用的門市訂單：零售付款的公版單改歸經銷·老客價（posEffectiveOrders）。只給讀取端用 */
   const posOrdersEff = useMemo(() => posEffectiveOrders(posOrders), [posOrders]);
+
+  /* ─── 一批匯入做完：整理成「上次匯入」、每個平台一句通知、切到該看的那一頁 ───── */
+  useEffect(() => {
+    persist(SK.impLast, impLast);
+  }, [impLast, persist]);
+  /* 門市只到一份，等超過 30 分鐘就收掉，免得隔天拿新的一份去配舊的 */
+  useEffect(() => {
+    if (!posWait) return undefined;
+    const t = setTimeout(() => {
+      posStage.current = { trans: null, orders: null };
+      setPosWait(null);
+    }, Math.max(0, posWait.at + POS_STAGE_TTL - Date.now()));
+    return () => clearTimeout(t);
+  }, [posWait]);
+  const goFixCost = (pf, ym) => {
+    pickMonth(ym);
+    goTo(pf, "miss");
+  };
+  useEffect(() => {
+    if (!impDone) return;
+    const src = {
+      shopline: [slOrders, slEffCosts],
+      shopee: [spOrders, spEffCosts],
+      pos: [posOrders, posEffCosts, posRatios],
+    };
+    const done = Object.keys(impDone.recs).filter((pf) => impDone.recs[pf].ids.size);
+    Object.keys(impDone.recs)
+      .filter((pf) => !done.includes(pf))
+      .forEach((pf) => toast(`這份${IMP_NAME[pf]}報表裡沒有訂單`, { type: "warning", duration: 6000 }));
+    /* 停在哪一頁：目前這頁有匯到就留著，沒有才切到第一份報表的平台 */
+    const stay = !done.length
+      ? impDone.half
+        ? "pos"
+        : platform
+      : done.includes(platform)
+      ? platform
+      : done[0];
+    /* 等下會換平台或換月份時，數字框裡正在打的先存到原本的地方；留在原頁就不打斷 */
+    const toYm = done.includes(stay)
+      ? impDone.recs[stay].dates.filter(Boolean).sort().pop()?.slice(0, 7)
+      : null;
+    if (stay !== platform || (toYm && toYm !== `${sY}-${sM}`)) {
+      const el = document.activeElement;
+      if (el && el.tagName === "INPUT" && el.type === "number") el.blur();
+    }
+    const out = {};
+    done.forEach((pf) => {
+      const r = impDone.recs[pf];
+      const [orders, costs, ratios] = src[pf];
+      const ids = [...r.ids].filter((id) => orders[id]);
+      const d = impDiff(pf, r.prev || {}, orders, ids);
+      const miss = impMissCosts(pf, orders, ids, costs, ratios);
+      const missYm = miss.map((m) => m.ym).sort().pop();
+      const dates = r.dates.filter(Boolean).sort();
+      const notes = [
+        ...r.late.flatMap((f) => f(orders)),
+        r.stale.size && {
+          w: true,
+          t: `這份比上次匯的舊，${r.stale.size} 張保留較新的狀態`,
+        },
+        ...impMovedNotes(d.moved),
+        miss.length && { miss, ym: missYm },
+        impOpenNote(pf, orders, ids, dates),
+      ]
+        /* 門市一次匯兩個月時，兩邊講同一件事只留一句 */
+        .filter((x, i, l) => x && (!x.t || l.findIndex((y) => y && y.t === x.t) === i))
+        /* 要處理的排前面 */
+        .sort((a, b) => (b.w || b.miss ? 1 : 0) - (a.w || a.miss ? 1 : 0));
+      out[pf] = {
+        at: Date.now(),
+        open: true,
+        range: `${mdRange(dates)}${
+          r.last && r.last.slice(0, 10) === dates[dates.length - 1] ? ` ${r.last.slice(11)}` : ""
+        }`,
+        n: ids.length,
+        add: d.add,
+        upd: d.upd,
+        notes,
+      };
+      const name = IMP_NAME[pf];
+      const warn = notes.filter((x) => x.w).length;
+      toast(
+        `${
+          pf === stay && pf !== platform ? `這份是${name}報表，已切到${name}頁。` : ""
+        }已匯入 ${ids.length} 張${name}訂單${
+          miss.length ? `，${miss.length} 項還沒填成本` : ""
+        }${warn ? `，${miss.length ? "另" : ""}有 ${warn} 件事要看（寫在「上次匯入」）` : ""}`,
+        {
+          type: miss.length || warn ? "warning" : "success",
+          duration: miss.length || warn || pf !== stay ? 10000 : 5000,
+          ...(miss.length
+            ? { actionLabel: "去補", action: () => goFixCost(pf, missYm) }
+            : pf !== stay
+            ? { actionLabel: "去看", action: () => goTo(pf) }
+            : {}),
+        }
+      );
+      if (pf === stay && dates.length) {
+        setSY(dates[dates.length - 1].slice(0, 4));
+        setSM(dates[dates.length - 1].slice(5, 7));
+      }
+    });
+    if (done.length) setImpLast((p) => ({ ...p, ...out }));
+    if (impDone.half) toast(impDone.half, { duration: 6000 });
+    if (stay !== platform) setPlatform(stay);
+    // 只在一批匯入做完時跑一次，用的是合併後那一輪的資料
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [impDone]);
 
   /* ─── Shopline Data Processing ────────────────────────────── */
   /* ─── 門市 POS 期間彙總 ─────────────────────────────────────── */
@@ -8913,6 +11790,8 @@ function ProfitCenter() {
         mm[it.key].totalCost += ic;
         mm[it.key].profitContribution += ir - ic;
         if (!has) mm[it.key].unsnapped = true;
+        /* missRev＝沒填成本的那幾列營收；跨月看時同一項可能只有一個月沒填 */
+        if (!has && !(unit > 0)) mm[it.key].missRev = (mm[it.key].missRev || 0) + ir;
       });
       t.rev += fin.gross;
       t.cost += fin.oCost;
@@ -8990,7 +11869,27 @@ function ProfitCenter() {
         map[ym].rev += fin.gross;
         const net = fin.missCost ? 0 : fin.finalNet;
         map[ym].net += net;
-        addDay(map[ym], o.date, fin.gross, net);
+        /* 細項只收成本齊全的單，跟門市頁大字同一個分母；r 開頭＝現場零售（總覽「淨利率比上月」用） */
+        const retail = !POS_CHANNELS.some((c) => c.key === o.channel && c.key !== "retail");
+        addDay(
+          map[ym],
+          o.date,
+          fin.gross,
+          net,
+          fin.missCost
+            ? { covRev: 0 }
+            : {
+                covRev: fin.gross,
+                ...splitGift(o.items, fin.oCost, "price", (it) => it.qty || 1, (it) =>
+                  posItemUnit(it, posEffCosts, posRatios)
+                ),
+                ch: fin.payFee,
+                opx: fin.opAmt,
+                tax: fin.txAmt,
+                rRev: retail ? fin.gross : 0,
+                rNet: retail ? net : 0,
+              }
+        );
       });
       return map;
     },
@@ -9077,8 +11976,9 @@ function ProfitCenter() {
         const ord =
           refunded > 0 ? { ...order, revenue: order.revenue - refunded } : order;
         const fin = slOrderFin(ord, slFp, slEffCosts);
+        const lineNet = slLineNets(ord);
         let hasAddOn = false;
-        order.items.forEach((item) => {
+        order.items.forEach((item, ii) => {
           const cv =
             Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
             item.snapshotCost !== null
@@ -9115,15 +12015,20 @@ function ProfitCenter() {
             )
           )
             mm[item.key].unsnapped = true;
-          /* 商品行營收＝結帳價×數量 − 該行分攤到的全單折扣／購物金／點數（舊資料無 share＝0） */
-          const ir = Math.max(
-              0,
-              (Number(item.price) || 0) * item.qty - (Number(item.share) || 0)
-            ),
+          const ir = lineNet[ii],
             ic = cv * item.qty;
           mm[item.key].profitContribution += ir - ic;
           mm[item.key].totalRevenue += ir;
           mm[item.key].totalCost += ic;
+          /* missRev＝沒填成本的那幾列營收；跨月看時同一項可能只有一個月沒填 */
+          if (
+            !(cv > 0) &&
+            !(
+              Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
+              item.snapshotCost !== null
+            )
+          )
+            mm[item.key].missRev = (mm[item.key].missRev || 0) + ir;
           if (item.isGift === true || safeText(item.name).includes("贈品")) {
             t.giftCost += ic;
             t.giftQty += item.qty;
@@ -9161,6 +12066,7 @@ function ProfitCenter() {
           taxAmt: tax,
           net,
           oCost: oc,
+          missCost: fin.missCost,
           currentOrderContribution: cm,
         };
       })
@@ -9170,7 +12076,8 @@ function ProfitCenter() {
       years,
       months,
       orderList: ol,
-      lossCount: ol.filter((o) => o.net < 0).length,
+      /* 缺成本的單算不出盈虧，不列進虧損筆數（跟門市同口徑） */
+      lossCount: ol.filter((o) => !o.missCost && o.net < 0).length,
       matrixList: Object.values(mm).sort((a, b) => b.soldQty - a.soldQty),
       summary: {
         ...t,
@@ -9270,6 +12177,16 @@ function ProfitCenter() {
           const ir = numOrZero(item.activityPrice) * uq * scale;
           prods[item.key].totalRevenue += ir;
           prods[item.key].totalCost += ic * uq;
+          /* missRev：同官網 */
+          if (
+            uq > 0 &&
+            !(ic > 0) &&
+            !(
+              Object.prototype.hasOwnProperty.call(item, "snapshotCost") &&
+              item.snapshotCost !== null
+            )
+          )
+            prods[item.key].missRev = (prods[item.key].missRev || 0) + ir;
           /* 與官網／門市同口徑＝毛利貢獻（營收−商品成本）。以前這裡另外扣了營業費＋稅
              但沒扣手續費，同一欄三平台三種算法（2026-09-23 盤查 F26） */
           prods[item.key].estProfit += ir - ic * uq;
@@ -9282,7 +12199,8 @@ function ProfitCenter() {
         tOp += fin.opAmt;
         tTx += fin.txAmt;
         validN++;
-        if (fin.finalNet < 0) lossN++;
+        /* 缺成本的單算不出盈虧，不列進虧損筆數（跟門市同口徑） */
+        if (!fin.missCost && fin.finalNet < 0) lossN++;
         return {
           ...order,
           partRef: fin.partRef,
@@ -9292,6 +12210,7 @@ function ProfitCenter() {
           totalOrderFee: fin.fee,
           channelFee: fin.fee,
           orderCost: fin.oCost,
+          missCost: fin.missCost,
           netIncome: fin.net,
           grossProfit: fin.gp,
           finalNetProfit: fin.finalNet,
@@ -9365,10 +12284,16 @@ function ProfitCenter() {
       const ym = String(o.date || "").substring(0, 7);
       if (ym.length < 7) return;
       if (!map[ym]) map[ym] = { rev: 0, net: 0, byDay: {} };
-      const net = slOrderFin(ord, slFp, slEffCosts).net;
+      const fin = slOrderFin(ord, slFp, slEffCosts);
+      const net = fin.net;
       map[ym].rev += ord.revenue || 0;
       map[ym].net += net;
-      addDay(map[ym], o.date, ord.revenue || 0, net);
+      addDay(map[ym], o.date, ord.revenue || 0, net, {
+        ...splitGift(o.items, fin.oc, "price", (it) => it.qty, (it) => slEffCosts[it.key]),
+        ch: fin.pf + fin.sc2,
+        opx: fin.opx,
+        tax: fin.tax,
+      });
     });
     return map;
   }, [slOrders, slFp, slEffCosts]);
@@ -9383,7 +12308,12 @@ function ProfitCenter() {
       if (!map[ym]) map[ym] = { rev: 0, net: 0, byDay: {} };
       map[ym].rev += fin.gross;
       map[ym].net += fin.finalNet;
-      addDay(map[ym], o.date, fin.gross, fin.finalNet);
+      addDay(map[ym], o.date, fin.gross, fin.finalNet, {
+        ...splitGift(o.items, fin.oCost, "activityPrice", fin.soldQtyOf, (it) => spEffCosts[it.key]),
+        ch: fin.fee,
+        opx: fin.opAmt,
+        tax: fin.txAmt,
+      });
     });
     /* 有分潤但當月無有效訂單時也要入帳（建立負值月份），與主視圖 afterComm 口徑一致 */
     Object.entries(commissions).forEach(([k, v]) => {
@@ -9404,7 +12334,7 @@ function ProfitCenter() {
         if (!map[k]) map[k] = { rev: 0, net: 0, byDay: {} };
         map[k].rev += v.rev;
         map[k].net += v.net;
-        if (v.comm) map[k].comm = (map[k].comm || 0) + v.comm;
+        if (v.comm !== undefined) map[k].comm = (map[k].comm || 0) + v.comm;
         Object.entries(v.byDay || {}).forEach(([d, x]) => {
           const t = map[k].byDay[d] || (map[k].byDay[d] = { rev: 0, net: 0 });
           t.rev += x.rev;
@@ -9489,8 +12419,11 @@ function ProfitCenter() {
   useEffect(() => {
     setPage(0);
     setExpandedId(null);
-    setRecipeEditKey(null);
   }, [lossOnly, dSearch, orderSort, sY, sM, platform, range]);
+  /* 配方編輯器只在換平台、換期間時收起來；在訂單表搜尋或排序不關它 */
+  useEffect(() => {
+    setRecipeEditKey(null);
+  }, [sY, sM, platform, range]);
 
   /* 2026-09-03 老闆定：載入不再自動跳到「資料裡的最新月份」，一律停在當月。
      當月還沒匯報表就顯示空白＋「此期間沒有任何有效訂單」提示，等匯入。
@@ -9580,32 +12513,52 @@ function ProfitCenter() {
     posUsage,
   ]);
 
+  const missCost = useMemo(() => {
+    /* 口徑＝本期真的有賣的商品（不含孤兒條目），且不受成本表的搜尋／篩選影響。
+       以前用 matrixList 算，在搜尋框打字就會讓 Hero 的未填提醒整個消失 */
+    const sold = matrixAll.filter((p) => (p.soldQty || 0) > 0);
+    const miss = sold.filter((p) => {
+      /* 門市掛了成本率的泛稱鍵＝有估算成本，不算未填 */
+      if (isPOS && Number(posRatios[p.key]) > 0) return false;
+      /* 本期每一列都已凍了非空快照成本的鍵＝淨利用的是快照，不算未填
+         （選全年時已鎖月份的改名舊鍵以前會一直報未填）（F21） */
+      if (p.unsnapped === false) return false;
+      const v = costsEff[p.key];
+      return v === undefined || v === null || v === "" || Number(v) === 0;
+    });
+    const rev = sold.reduce((t, p) => t + (p.totalRevenue || 0), 0);
+    return {
+      total: sold.length,
+      n: miss.length,
+      keys: new Set(miss.map((p) => p.key)),
+      /* 只算真的沒成本的那幾列；選全年時，已鎖月份的營收不算進來 */
+      share: rev > 0 ? miss.reduce((t, p) => t + (p.missRev || 0), 0) / rev : 0,
+    };
+  }, [matrixAll, costsEff, isPOS, posRatios]);
+
   const matrixList = useMemo(() => {
+    /* 沒填成本的列毛利寫「—」，排序時跟沒有營收的一起沉底 */
     const gmOf = (p) =>
-      p.totalRevenue > 0
+      p.totalRevenue > 0 && !missCost.keys.has(p.key)
         ? (p.totalRevenue - p.totalCost) / p.totalRevenue
         : -Infinity;
+    const gpOf = (p) =>
+      missCost.keys.has(p.key)
+        ? -Infinity
+        : p.profitContribution || p.estProfit || 0;
     return matrixAll
       .filter((p) => !cleanupOnly || p.stale)
       .filter((p) => !soldOnly || (p.soldQty || 0) > 0)
-      .filter(
-        (p) =>
-          !dMSearch ||
-          p.name.toLowerCase().includes(dMSearch.toLowerCase()) ||
-          (p.option || "").toLowerCase().includes(dMSearch.toLowerCase())
-      )
+      /* 只看未填：打開那一刻的名單＋之後新缺的，剛填好的那列先留著（G-3） */
+      .filter((p) => !missKeys || missKeys.has(p.key) || missCost.keys.has(p.key))
+      .filter((p) => matchWords(dMSearch, p.name, p.option))
       .sort((a, b) => {
         const { key, dir } = costSort;
         const m = dir === "desc" ? -1 : 1;
         if (key === "name")
           return m * String(a.name).localeCompare(String(b.name));
         if (key === "soldQty") return m * ((a.soldQty || 0) - (b.soldQty || 0));
-        if (key === "profit")
-          return (
-            m *
-            ((a.profitContribution || a.estProfit || 0) -
-              (b.profitContribution || b.estProfit || 0))
-          );
+        if (key === "profit") return m * (gpOf(a) - gpOf(b));
         if (key === "margin") return m * (gmOf(a) - gmOf(b));
         if (key === "cost")
           return (
@@ -9614,8 +12567,74 @@ function ProfitCenter() {
           );
         return 0;
       });
-  }, [matrixAll, dMSearch, costSort, costsEff, cleanupOnly, soldOnly]);
+  }, [matrixAll, dMSearch, costSort, costsEff, cleanupOnly, soldOnly, missKeys, missCost]);
 
+  /* 刪手填成本＋配方，10 秒內可復原；批次清理、列尾垃圾桶、移除配方共用（C-4／E-10） */
+  const removeCostKeys = useCallback(
+    (keys, msg, recipeOnly) => {
+      const removedCosts = {};
+      const removedRecipes = {};
+      const { pf, costs: before } = costNow.current;
+      const take = (setter, bag) =>
+        setter((p) => {
+          const n = { ...p };
+          keys.forEach((k) => {
+            if (n[k] !== undefined) {
+              bag[k] = n[k];
+              delete n[k];
+            }
+          });
+          return n;
+        });
+      if (!recipeOnly) take(setCosts, removedCosts);
+      take(setRecipes, removedRecipes);
+      toast(msg, {
+        type: "info",
+        action: () => {
+          /* 只補回「目前還是空的」鍵：使用者在這 10 秒內重填的成本不能被舊值蓋掉。
+             「空」的口徑要跟 missCost／CostInput 一樣＝undefined／null／""／0——
+             清除後那格若被聚焦再失焦會 commit 0，用 undefined 判會誤以為使用者填過。
+             略過的鍵用 Set 收（updater 在 StrictMode 會跑兩次，計數器會重複加），
+             而且 updater 要到 React 下一次 render 才執行，提示要等它跑完再讀 */
+          const skipped = new Set();
+          const blankCost = (v) =>
+            v === undefined || v === null || v === "" || !(Number(v) > 0);
+          const blankRecipe = (v) => !Array.isArray(v) || v.length === 0;
+          /* 配方優先於手填：刪掉後改填手填成本的，把舊配方補回去會讓新填的失效 */
+          const nowC = costNow.current.costsAll[pf] || {};
+          const nowR = costNow.current.recipesAll[pf] || {};
+          const redone = new Set(
+            keys.filter(
+              (k) =>
+                !blankRecipe(nowR[k]) ||
+                (!blankCost(nowC[k]) &&
+                  !(recipeOnly && Number(nowC[k]) === Number(before[k])))
+            )
+          );
+          const restore = (setter, removed, blank) =>
+            setter((p) => {
+              const n = { ...p };
+              Object.entries(removed).forEach(([k, v]) => {
+                if (!redone.has(k) && blank(n[k])) n[k] = v;
+                else skipped.add(k);
+              });
+              return n;
+            });
+          restore(setCosts, removedCosts, blankCost);
+          restore(setRecipes, removedRecipes, blankRecipe);
+          setTimeout(() => {
+            if (skipped.size > 0)
+              toast(
+                `已復原，但略過 ${skipped.size} 項（清除後已重新填過，保留新值）`,
+                { type: "warning", duration: 8000 }
+              );
+          }, 0);
+        },
+        actionLabel: "復原",
+      });
+    },
+    [setCosts, setRecipes, toast]
+  );
   /* 一鍵清理：刪除目前清單（久未使用過濾後）的手填成本與配方，可復原。
      「從未售出」的鍵不進批次刪除：照交接檔七之五第 3 條，限定組合上架就先建配方，
      那些配方在第一筆訂單進來前都是「無銷售紀錄」，批次清掉會把正在賣的新品刪掉（F25）。
@@ -9635,107 +12654,30 @@ function ProfitCenter() {
           : "") +
         `\n訂單紀錄不受影響；之後若再售出，商品會重新出現在清單（成本需重填）。\n10 秒內可在右下角通知按「復原」。`,
       danger: true,
-      onOk: () => {
-        const removedCosts = {};
-        const removedRecipes = {};
-        setCosts((p) => {
-          const n = { ...p };
-          keys.forEach((k) => {
-            if (n[k] !== undefined) {
-              removedCosts[k] = n[k];
-              delete n[k];
-            }
-          });
-          return n;
-        });
-        setRecipes((p) => {
-          const n = { ...p };
-          keys.forEach((k) => {
-            if (n[k] !== undefined) {
-              removedRecipes[k] = n[k];
-              delete n[k];
-            }
-          });
-          return n;
-        });
-        toast(`已清除 ${keys.length} 項成本／配方`, {
-          type: "info",
-          action: () => {
-            /* 只補回「目前還是空的」鍵：使用者在這 10 秒內重填的成本不能被舊值蓋掉。
-               「空」的口徑要跟 missCost／CostInput 一樣＝undefined／null／""／0——
-               清除後那格若被聚焦再失焦會 commit 0，用 undefined 判會誤以為使用者填過。
-               略過的鍵用 Set 收（updater 在 StrictMode 會跑兩次，計數器會重複加），
-               而且 updater 要到 React 下一次 render 才執行，提示要等它跑完再讀 */
-            const skipped = new Set();
-            const blankCost = (v) =>
-              v === undefined || v === null || v === "" || !(Number(v) > 0);
-            const blankRecipe = (v) => !Array.isArray(v) || v.length === 0;
-            const restore = (setter, removed, blank) =>
-              setter((p) => {
-                const n = { ...p };
-                Object.entries(removed).forEach(([k, v]) => {
-                  if (blank(n[k])) n[k] = v;
-                  else skipped.add(k);
-                });
-                return n;
-              });
-            restore(setCosts, removedCosts, blankCost);
-            restore(setRecipes, removedRecipes, blankRecipe);
-            setTimeout(() => {
-              if (skipped.size > 0)
-                toast(
-                  `已復原，但略過 ${skipped.size} 項（清除後已重新填過，保留新值）`,
-                  { type: "warning", duration: 8000 }
-                );
-            }, 0);
-          },
-          actionLabel: "復原",
-        });
-      },
+      onOk: () => removeCostKeys(keys, `已清除 ${keys.length} 項成本／配方`),
     });
   };
-
-  const missCost = useMemo(() => {
-    /* 口徑＝本期真的有賣的商品（不含孤兒條目），且不受成本表的搜尋／篩選影響。
-       以前用 matrixList 算，在搜尋框打字就會讓 Hero 的未填提醒整個消失 */
-    const sold = matrixAll.filter((p) => (p.soldQty || 0) > 0);
-    const miss = sold.filter((p) => {
-      /* 門市掛了成本率的泛稱鍵＝有估算成本，不算未填 */
-      if (isPOS && Number(posRatios[p.key]) > 0) return false;
-      /* 本期每一列都已凍了非空快照成本的鍵＝淨利用的是快照，不算未填
-         （選全年時已鎖月份的改名舊鍵以前會一直報未填）（F21） */
-      if (p.unsnapped === false) return false;
-      const v = costsEff[p.key];
-      return v === undefined || v === null || v === "" || Number(v) === 0;
-    });
-    return {
-      total: sold.length,
-      n: miss.length,
-      keys: new Set(miss.map((p) => p.key)),
-    };
-  }, [matrixAll, costsEff, isPOS, posRatios]);
 
   const filteredOrders = useMemo(() => {
     if (!currentData) return [];
     const list = currentData.orderList;
     return list
       .filter((o) => {
-        if (lossOnly && (isSL ? o.net >= 0 : o.finalNetProfit >= 0))
+        /* 缺成本的單算不出賺賠，不混進虧損單 */
+        if (
+          lossOnly &&
+          (o.missCost || (isSL ? o.net >= 0 : o.finalNetProfit >= 0))
+        )
           return false;
-        if (dSearch) {
-          const t = dSearch.toLowerCase();
-          const oid = String(o.orderId).toLowerCase();
-          if (
-            !oid.includes(t) &&
-            !(o.items || []).some((i) =>
-              String(i.name || "")
-                .toLowerCase()
-                .includes(t)
-            )
-          )
-            return false;
-        }
-        return true;
+        /* 三頁同一套比對：規格也找得到（以前「半斤」78 張只出來 23 張），打幾個詞就每個詞都要有 */
+        return matchWords(
+          dSearch,
+          o.orderId,
+          o.status,
+          o.paymentMethod,
+          o.deliveryMethod,
+          ...(o.items || []).map((i) => `${i.name} ${i.option || ""}`)
+        );
       })
       .sort((a, b) => {
         const { key, dir } = orderSort;
@@ -9764,6 +12706,12 @@ function ProfitCenter() {
           return (
             m * `${a.date}${a.orderId}`.localeCompare(`${b.date}${b.orderId}`)
           );
+        /* 缺成本的單沒有成本、毛利、淨利可比，升冪降冪都排最後（跟門市一樣） */
+        if (
+          ["cost", "profit", "net"].includes(key) &&
+          !!a.missCost !== !!b.missCost
+        )
+          return a.missCost ? 1 : -1;
         if (key === "revenue")
           return m * ((av.revenue || 0) - (bv.revenue || 0));
         if (key === "fee") return m * ((av.fee || 0) - (bv.fee || 0));
@@ -9797,6 +12745,46 @@ function ProfitCenter() {
       );
     });
   }, [currentData, ordersOfPlatform, isPOS]);
+
+  /* 「只看未填」：換期間或鎖定就收掉；全部填好也收掉並說一聲（G-3） */
+  const costView = `${platform}|${sY}|${sM}|${range.from}|${range.to}`;
+  const missView = useRef("");
+  useEffect(() => {
+    if (!missKeys) return;
+    if (isLocked || missView.current !== costView) setMissKeys(null);
+    else if (missCost.n === 0 && !recipeEditKey) {
+      setMissKeys(null);
+      toast("本期成本都填好了", { type: "success" });
+    }
+  }, [missKeys, isLocked, costView, missCost.n, recipeEditKey, toast]);
+  /* 建議配方：有未填、又還沒鎖定才算（鎖定後不要出現未填，老闆 2026-09-03）（G-1） */
+  const suggest = useMemo(() => {
+    if (isOverview || isLocked || !missCost.n) return null;
+    const find = buildSuggest(
+      suggestRows(
+        { sl: slRecipes, sp: spRecipes, pos: posRecipes },
+        { sl: slUsage, sp: spUsage, pos: posUsage },
+        spOrders
+      ),
+      components
+    );
+    const pf = isPOS ? "pos" : isSL ? "sl" : "sp";
+    const out = new Map();
+    matrixAll.forEach((p) => {
+      if (!missCost.keys.has(p.key)) return;
+      const qty = p.paidQty ?? p.soldQty;
+      const s = find({ pf, key: p.key, name: p.name, option: p.option });
+      out.set(p.key, sgGate(s, qty > 0 ? (p.totalRevenue || 0) / qty : 0, components));
+    });
+    return out;
+  }, [
+    isOverview, isLocked, isPOS, isSL, missCost, matrixAll, components, spOrders,
+    slRecipes, spRecipes, posRecipes, slUsage, spUsage, posUsage,
+  ]);
+  const sureItems = useMemo(
+    () => (suggest ? matrixAll.filter((p) => suggest.get(p.key)?.sure) : []),
+    [suggest, matrixAll]
+  );
 
   /* 目前檢視期間鎖進快照的費率參數（回答「這個月當時用的是幾 %」）；
      期間內若有多組（各月不同）會分組列出 */
@@ -9835,6 +12823,13 @@ function ProfitCenter() {
     return { list, mixed: sets.size > 1, nullCostCount: nullCostKeys.size };
   }, [currentData, ordersOfPlatform]);
   const pct = (v) => (v === null ? "—" : `${v}%`);
+  /* 官網、蝦皮沒鎖定時也寫出現在是用幾 % 算的（以前只有門市會寫） */
+  const liveFeeTag = isLocked ? null : (
+    <Tag v="default" className="m-hide">
+      {snapParams ? "部分訂單帶快照（見側欄）・現值" : "即時"} 營業費{" "}
+      {parseFloat(slFp.opExpense) || 0}%・稅 {parseFloat(slFp.tax) || 0}%
+    </Tag>
+  );
 
   /* mode：undefined＝依目前狀態鎖定／解除；"fill"＝已鎖月份只補「成本未填（null）」的品項，
      不動參數與其他品項（以前唯一的路是解除→重鎖，會把整月凍結成本一起丟掉）（F05） */
@@ -10108,21 +13103,25 @@ function ProfitCenter() {
     const b = new Blob([JSON.stringify(bundle, null, 2)], {
       type: "application/json",
     });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(b);
-    a.download = `${pfTag}_costs_${
-      new Date().toISOString().split("T")[0]
-    }.json`;
-    a.click();
+    /* 日期用台灣當天（以前用 UTC，早上 8 點前按檔名會少一天） */
+    const t = new Date();
+    const ymd = [t.getFullYear(), t.getMonth() + 1, t.getDate()]
+      .map((n) => String(n).padStart(2, "0"))
+      .join("-");
+    downloadBlob(b, `${pfTag}_costs_${ymd}.json`);
+    toast(
+      `已備份${isPOS ? "門市" : isSL ? "官網" : "蝦皮"}成本、配方${
+        isPOS ? "、成本率" : ""
+      }與原料庫`,
+      { type: "success" }
+    );
   };
   const impC = (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     /* 與報表匯入、成本編輯同一道閘門：首載四份快照到齊前不收寫入，
        否則首份 meta 快照一到就把剛還原的整張表蓋回雲端版 */
-    if (listenerDead.current) { toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" }); e.target.value = ""; return; }
-    if (!cReady) {
-      toast(onlineRef.current ? "雲端同步中，請等右上角同步燈變綠再還原" : "目前離線，連上網路後再還原", { type: "warning" });
+    if (!guardWrite("還原")) {
       e.target.value = "";
       return;
     }
@@ -10335,32 +13334,82 @@ function ProfitCenter() {
     }));
     setNewComp({ name: "", price: "", cat: "" });
   };
+  /* 成本表的按鈕要讀的最新資料放 ref：函式不用跟著資料換新，改一格成本不會整張表重畫（C-5） */
+  const costNow = useRef({});
+  useEffect(() => {
+    costNow.current = {
+      pf: isPOS ? "pos" : isSL ? "sl" : "sp",
+      costs,
+      recipes,
+      ratios: isPOS ? posRatios : {},
+      components,
+      suggest,
+      costsAll: { sl: slCosts, sp: spCosts, pos: posCosts },
+      recipesAll: { sl: slRecipes, sp: spRecipes, pos: posRecipes },
+      orders: { sl: slOrders, sp: spOrders, pos: posOrders },
+    };
+  });
+  const writeCompPrice = useCallback(
+    (compId, was, n) => {
+      const { components: cs, recipesAll, orders } = costNow.current;
+      setComponents((p) =>
+        p[compId] ? { ...p, [compId]: { ...p[compId], price: n } } : p
+      );
+      const cur = nowYM();
+      const note = priceNote(openMonthsOf(compId, recipesAll, orders), `${cur.y}-${cur.m}`);
+      toast(`${cs[compId]?.name || "原料"} ${was} → ${n}。${note.text}`, {
+        type: note.late ? "warning" : "success",
+        actionLabel: "復原",
+        /* 這 10 秒內又被改過就不動，留新的 */
+        action: () => {
+          if (Number(costNow.current.components[compId]?.price) !== n) {
+            toast("後來又改過這個單價，保留新的", { type: "info" });
+            return;
+          }
+          setComponents((p) =>
+            p[compId] ? { ...p, [compId]: { ...p[compId], price: was } } : p
+          );
+        },
+      });
+    },
+    [toast]
+  );
   const commitCompField = useCallback((compId, field, value) => {
     if (!guardWrite()) return false;
     if (field === "price") {
+      /* 空值不寫（FpInput 已擋，這裡防別的呼叫者） */
       const t = String(value ?? "").trim();
-      if (t === "" || !Number.isFinite(Number(t)) || Number(t) < 0) return false;
+      const n = Number(t);
+      if (t === "" || !Number.isFinite(n) || n < 0) return false;
+      const c = costNow.current.components?.[compId];
+      if (!c) return false;
+      const was = Number(c.price) || 0;
+      if (n === was) return false;
+      /* 差 3 倍以上多半是多打或少打一個 0：框先退回原價，按確定才寫 */
+      if (was > 0 && (n > was * 3 || n < was / 3)) {
+        setConfirmBox({
+          title: "單價差很多，再看一次",
+          message: `「${c.name}」要從 ${was} 改成 ${n}。\n沒有打錯就按「確定」。`,
+          danger: false,
+          /* 按著 Enter 不放會連發：焦點先放「取消」，寧可不改 */
+          safe: true,
+          onOk: () => writeCompPrice(compId, was, n),
+        });
+        return false;
+      }
+      writeCompPrice(compId, was, n);
+      return true;
     }
     setComponents((p) => {
       const c = p[compId];
       if (!c) return p;
-      if (field === "price") {
-        /* 空值不寫（FpInput 已擋，這裡防別的呼叫者） */
-        if (String(value ?? "").trim() === "") return p;
-        const n = Number(value);
-        if (!Number.isFinite(n) || n < 0) return p;
-        return {
-          ...p,
-          [compId]: { ...c, price: n },
-        };
-      }
-      if (field === "cat") {
-        return { ...p, [compId]: { ...c, cat: safeText(value) } };
-      }
-      const name = safeText(value);
-      return name ? { ...p, [compId]: { ...c, name } } : p;
+      /* 點進去沒改就離開：不要換新物件，不然三平台成本會整套重算一次（C-11） */
+      const t = safeText(value);
+      if (field === "cat")
+        return t === safeText(c.cat) ? p : { ...p, [compId]: { ...c, cat: t } };
+      return t && t !== c.name ? { ...p, [compId]: { ...c, name: t } } : p;
     });
-  }, [guardWrite]);
+  }, [guardWrite, writeCompPrice]);
   /* 原料庫分組（未分類排最後）與既有分類清單（datalist 建議用） */
   const compGroups = useMemo(() => {
     const g = {};
@@ -10417,38 +13466,182 @@ function ProfitCenter() {
       },
     });
   };
-  const setRecipeLine = (key, idx, patch) =>
-    guardWrite() &&
-    setRecipes((p) => {
-      const lines = [...(p[key] || [])];
-      if (patch === null) lines.splice(idx, 1);
-      else lines[idx] = { ...lines[idx], ...patch };
-      const n = { ...p };
-      if (lines.length) n[key] = lines;
-      else delete n[key];
-      return n;
-    });
-  const addRecipeLine = (key, compId) => {
-    if (!compId || !guardWrite()) return;
-    setRecipes((p) => ({
-      ...p,
-      [key]: [...(p[key] || []), { compId, qty: 1 }],
-    }));
-  };
-  const removeRecipe = (key) =>
+  const setRecipeLine = useCallback(
+    (key, idx, patch) =>
+      guardWrite() &&
+      setRecipes((p) => {
+        const lines = [...(p[key] || [])];
+        if (patch === null) lines.splice(idx, 1);
+        else lines[idx] = { ...lines[idx], ...patch };
+        const n = { ...p };
+        if (lines.length) n[key] = lines;
+        else delete n[key];
+        return n;
+      }),
+    [guardWrite, setRecipes]
+  );
+  const addRecipeLine = useCallback(
+    (key, compId) => {
+      if (!compId || !guardWrite()) return;
+      setRecipes((p) => ({
+        ...p,
+        [key]: [...(p[key] || []), { compId, qty: 1 }],
+      }));
+    },
+    [guardWrite, setRecipes]
+  );
+  /* 刪掉後會怎樣：有幾張還沒鎖定的單用到它 */
+  const afterRemove = useCallback((key) => {
+    const { pf, ratios, orders } = costNow.current;
+    const n = openCostOrders(pf, orders[pf]).filter((o) => o.keys.includes(key)).length;
+    if (!n) return "";
+    return `\n⚠ 還沒鎖定的 ${n} 張訂單用到它，之後會${
+      Number(ratios[key]) > 0 ? "改用成本率估算" : "變成未填成本"
+    }。`;
+  }, []);
+  const removeRecipe = useCallback(
+    (p) => {
+      if (!guardWrite()) return;
+      const hand = Number(costNow.current.costs[p.key]) || 0;
+      const rate = Number(costNow.current.ratios[p.key]) || 0;
+      setConfirmBox({
+        title: "移除配方",
+        message:
+          (hand > 0
+            ? `移除後改用之前手填的單位成本 ${fmt$d(hand)}。`
+            : rate > 0
+            ? `這一項沒有手填成本，移除後改用成本率 ${rate}% 估算。`
+            : `這一項沒有手填成本，移除後要重新填。${afterRemove(p.key)}`) +
+          "\n10 秒內可在右下角通知按「復原」。",
+        danger: false,
+        onOk: () => removeCostKeys([p.key], "已移除配方", true),
+      });
+    },
+    [guardWrite, afterRemove, removeCostKeys]
+  );
+  /* 列尾垃圾桶：手填成本和配方一起刪。以前只刪手填，掛配方的商品（官網 1,380 列全部都有）
+     按了確定畫面完全不變（C-4／E-10） */
+  const askDeleteCost = useCallback(
+    (p) => {
+      if (!guardWrite()) return;
+      const { costs: cs, recipes: rs } = costNow.current;
+      const lines = (rs[p.key] || []).length;
+      const what = [
+        lines ? `配方 ${lines} 行` : "",
+        cs[p.key] !== undefined ? `手填成本 ${fmt$d(cs[p.key])}` : "",
+      ].filter(Boolean);
+      if (!what.length) return;
+      const nm = `${stripShop(p.name)}${
+        p.option && p.option !== "標準規格" ? `（${p.option}）` : ""
+      }`;
+      setConfirmBox({
+        title: "刪除成本設定",
+        message: `「${nm}」會刪掉：${what.join("、")}。${afterRemove(
+          p.key
+        )}\n訂單和已鎖定的月份不變。10 秒內可在右下角通知按「復原」。`,
+        danger: true,
+        onOk: () => {
+          setRecipeEditKey((k) => (k === p.key ? null : k));
+          removeCostKeys([p.key], "已刪除成本設定");
+        },
+      });
+    },
+    [guardWrite, afterRemove, removeCostKeys]
+  );
+  /* 套用建議配方：只寫現在還沒填的；復原只拿掉這次加、後來沒再改過的（G-1） */
+  const applySuggest = useCallback(
+    (items) => {
+      if (!guardWrite()) return;
+      const add = {};
+      items.forEach((p) => {
+        const s = costNow.current.suggest?.get(p.key);
+        if (s) add[p.key] = s.lines.map((l) => ({ ...l }));
+      });
+      const keys = Object.keys(add);
+      if (!keys.length) return;
+      setRecipes((p) => {
+        const n = { ...p };
+        keys.forEach((k) => {
+          if (!(n[k] || []).length) n[k] = add[k];
+        });
+        return n;
+      });
+      toast(keys.length > 1 ? `已套用 ${keys.length} 項配方` : "已套用配方", {
+        type: "success",
+        actionLabel: "復原",
+        action: () =>
+          setRecipes((p) => {
+            const n = { ...p };
+            keys.forEach((k) => {
+              if (JSON.stringify(n[k]) === JSON.stringify(add[k])) delete n[k];
+            });
+            return n;
+          }),
+      });
+    },
+    [guardWrite, setRecipes, toast]
+  );
+  const askApplySure = () =>
     guardWrite() &&
     setConfirmBox({
-      title: "移除配方",
-      message:
-        "移除後此商品改回「手填單位成本」（右欄輸入框），原手填值若存在會恢復生效。",
+      title: `套用可靠的 ${sureItems.length} 項`,
+      message: (
+        <>
+          照現有的配方推出來的，看過沒問題再按「確定」。10 秒內可以復原。
+          <div
+            style={{
+              maxHeight: "min(46vh, 380px)",
+              overflowY: "auto",
+              border: "1px solid var(--s3)",
+              borderRadius: 10,
+              marginTop: 10,
+              whiteSpace: "normal",
+            }}
+          >
+            {sureItems.map((p) => {
+              const s = suggest.get(p.key);
+              return (
+                <div
+                  key={p.key}
+                  style={{ padding: "8px 12px", borderBottom: "1px solid var(--s3)" }}
+                >
+                  <div style={{ display: "flex", gap: 10, color: "var(--t1)", fontWeight: 700 }}>
+                    <span style={{ flex: "1 1 auto", minWidth: 0 }}>
+                      {stripShop(p.name)}
+                      {p.option && p.option !== "標準規格" ? `（${p.option}）` : ""}
+                    </span>
+                    <span style={{ fontFamily: mono, whiteSpace: "nowrap" }}>
+                      {fmt$d(s.cost)}
+                    </span>
+                  </div>
+                  <div>{recipeText(s.lines, components)}</div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      ),
       danger: false,
-      onOk: () =>
-        setRecipes((p) => {
-          const n = { ...p };
-          delete n[key];
-          return n;
-        }),
+      onOk: () => applySuggest(sureItems),
     });
+  const editRecipe = useCallback(
+    (key) => setRecipeEditKey((k) => (k === key ? null : key)),
+    []
+  );
+  const sortCost = useCallback(
+    (key) =>
+      setCostSort((p) => ({
+        key,
+        dir: p.key === key && p.dir === "desc" ? "asc" : "desc",
+      })),
+    []
+  );
+  const clearCostFilters = useCallback(() => {
+    setMSearch("");
+    setSoldOnly(false);
+    setCleanupOnly(false);
+    setMissKeys(null);
+  }, []);
 
   /* ─── 匯出本期損益報表（CSV，含 BOM 供 Excel 直開） ──────── */
   const expReport = () => {
@@ -10465,6 +13658,11 @@ function ProfitCenter() {
         : `${sY}-${effM}`;
     const r0 = Math.round;
     const rows = [];
+    /* 有缺成本的單時，彙總的淨利會比明細加總高：寫明幾筆，才不會以為算錯 */
+    const missRow = (list) => {
+      const n = list.filter((o) => o.missCost).length;
+      return n ? [["缺成本訂單", `${n} 筆（彙總裡成本以 0 計，淨利偏高；明細的淨利留空）`]] : [];
+    };
     /* 明細列跟畫面同步套用「虧損篩選／搜尋」；彙總列維持全期間口徑並明確標註 */
     const filterBits = [];
     if (lossOnly) filterBits.push("僅虧損單");
@@ -10476,7 +13674,7 @@ function ProfitCenter() {
       rows.push(
         ["平台", "官網"],
         ["期間", pl],
-        ["有效訂單", slD0.valid],
+        ["訂單數", slD0.valid],
         ["營收", r0(slD0.rev)],
         ["商品成本", r0(slD0.cost)],
         ["通路費用（金流+物流）", r0(slD0.pFee + slD0.sCost)],
@@ -10484,12 +13682,13 @@ function ProfitCenter() {
         ["稅賦", r0(slD0.taxTotal)],
         ["最終淨利", r0(slD0.net)],
         ["淨利率", (slD0.trueNetMargin * 100).toFixed(2) + "%"],
-        ["平均客單價", r0(slD0.rev / (slD0.valid || 1))],
+        ...missRow(slData.orderList),
+        ["客單價", r0(slD0.rev / (slD0.valid || 1))],
         ["加購品營收（含於營收）", r0(slD0.addOnRev)],
         [
           "加購滲透率",
           ((slD0.valid > 0 ? slD0.addOnOrders / slD0.valid : 0) * 100).toFixed(
-            1
+            2
           ) + "%",
         ],
         []
@@ -10506,36 +13705,52 @@ function ProfitCenter() {
         "營業費",
         "稅賦",
         "最終淨利",
+        /* 新欄位都加在最後面，前面的欄序不動（舊的 Excel 公式不會跑掉） */
+        "付款方式",
+        "配送方式",
+        "商品",
+        "折扣額",
+        "贈品成本",
+        "運費淨額（物流成本−客人付運費）",
       ]);
-      filteredOrders.forEach((o) =>
+      filteredOrders.forEach((o) => {
+        const x = orderExtras("shopline", o, slEffCosts);
         rows.push([
           o.date,
           o.orderId,
           o.status,
           r0(o.revenue),
           r0(o.channelFee),
-          r0(o.oCost),
-          r0(o.currentOrderContribution),
+          /* 缺成本的單寫「缺」、毛利淨利留空，跟門市匯出一樣 */
+          o.missCost ? "缺" : r0(o.oCost),
+          o.missCost ? "" : r0(o.currentOrderContribution),
           r0(o.opx),
           r0(o.taxAmt),
-          r0(o.net),
-        ])
-      );
+          o.missCost ? "" : r0(o.net),
+          o.paymentMethod,
+          o.deliveryMethod,
+          orderItemsText(o.items),
+          r0(x.disc),
+          r0(x.gift),
+          r0(x.ship),
+        ]);
+      });
     } else if (spS0) {
       rows.push(
         ["平台", "蝦皮"],
         ["期間", pl],
-        ["有效訂單", spS0.validN],
+        ["訂單數", spS0.validN],
         ["營收（含補貼還原）", r0(spS0.tG)],
         ["商品成本", r0(spS0.tC)],
         ["通路費用（手續費+金流+蝦幣回饋）", r0(spS0.tF)],
-        ["賣場優惠券（已含於營收，不另扣）", r0(spS0.tV)],
+        ["賣場優惠券（營收已是扣券後）", r0(spS0.tV)],
         ["營業費（含廣告）", r0(spS0.tOp)],
         ["稅賦", r0(spS0.tTx)],
         ["分潤", r0(spS0.comm)],
         ["分潤後淨利", r0(spS0.afterComm)],
         ["淨利率", (spS0.netMargin * 100).toFixed(2) + "%"],
-        ["平均客單價", r0(spS0.avgAOV)],
+        ...missRow(spData.orderList),
+        ["客單價", r0(spS0.avgAOV)],
         ["單筆平均淨利", r0(spS0.avgNetPer)],
         []
       );
@@ -10551,47 +13766,63 @@ function ProfitCenter() {
         "營業費",
         "稅賦",
         "分潤前淨利",
+        "商品",
+        "折扣額（賣場券）",
+        "贈品成本",
       ]);
-      filteredOrders.forEach((o) =>
+      filteredOrders.forEach((o) => {
+        const x = orderExtras("shopee", o, spEffCosts);
         rows.push([
           o.date,
           o.orderId,
           o.status,
           r0(o.localGross),
           r0(o.channelFee),
-          r0(o.orderCost),
-          r0(o.grossProfit),
+          o.missCost ? "缺" : r0(o.orderCost),
+          o.missCost ? "" : r0(o.grossProfit),
           r0(o.orderOpExpense),
           r0(o.orderTax),
-          r0(o.finalNetProfit),
-        ])
-      );
+          o.missCost ? "" : r0(o.finalNetProfit),
+          orderItemsText(o.items),
+          r0(x.disc),
+          r0(x.gift),
+        ]);
+      });
     }
     if (!rows.length) return;
     downloadCsv(rows, `${isSL ? "官網" : "蝦皮"}損益報表_${pl}.csv`);
     toast("報表已匯出", { type: "success" });
   };
 
+  /* 被擋下時回 false，輸入框才知道要退回原本的數字 */
   const handleComm = useCallback(
     (key, value) => {
-      if (!guardWrite()) return;
+      if (!guardWrite("改分潤")) return false;
       monthlyUpd(setCommissions, key, value);
     },
     [guardWrite]
   );
+  const commNeg = useCallback(
+    () => toast("分潤請填 0 以上的數字，已退回原本的", { type: "warning" }),
+    [toast]
+  );
+  const commCleared = useCallback(
+    (key, old) =>
+      toast(`已清除 ${String(key).replace("-", "/")} 的分潤`, {
+        /* 這 10 秒內又填了新數字就不蓋掉 */
+        action: () => setCommissions((p) => (key in p ? p : { ...p, [key]: old })),
+      }),
+    [toast]
+  );
   const commitCost = useCallback(
     (key, n) => {
-      if (listenerDead.current) { toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" }); return false; }
-      if (!cReady) {
-        toast(onlineRef.current ? "雲端同步中，請稍候再填成本" : "目前離線，連上網路後再填成本", { type: "warning" });
-        return false;
-      }
+      if (!guardWrite("填成本")) return false;
       if (n < 0) return false;
       /* 門市要寫 posCosts——原本只分 isSL/否，門市手填會寫進蝦皮成本表（打完就不見） */
       const setter = isPOS ? setPosCosts : isSL ? setSlCosts : setSpCosts;
       setter((pr) => ({ ...pr, [key]: n }));
     },
-    [isSL, isPOS, cReady, toast]
+    [isSL, isPOS, guardWrite]
   );
   /* 門市發票判定手動覆寫（逐單；reset＝恢復自動判定）。稅是即時算的，不受快照凍結 */
   const togglePosInvoice = useCallback((orderId, mode) => {
@@ -10620,11 +13851,7 @@ function ProfitCenter() {
 
   const commitFp = useCallback(
     (field, v) => {
-      if (listenerDead.current) { toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" }); return false; }
-      if (!cReady) {
-        toast(onlineRef.current ? "雲端同步中，請稍候再改參數" : "目前離線，連上網路後再改參數", { type: "warning" });
-        return false;
-      }
+      if (!guardWrite("改參數")) return false;
       /* 費率／目標一律要是 0 以上的數字：空值或負數寫進去，未鎖月份的淨利會整批失真（F07） */
       const t = String(v ?? "").trim();
       if (t === "" || !Number.isFinite(Number(t)) || Number(t) < 0) {
@@ -10642,32 +13869,126 @@ function ProfitCenter() {
         setSpFp((p) => (p[field] === v ? p : { ...p, [field]: v }));
       }
     },
-    [isSL, isPOS, cReady, toast]
+    [isSL, isPOS, guardWrite, toast]
   );
 
   /* ── 未填成本跳轉 helper ── */
-  const jumpToFirstMissCost = () => {
-    /* 先清空所有篩選，避免缺成本項目被篩掉導致跳轉落空（延遲需大於搜尋 debounce） */
-    openFold("cost");
+  const showMissOnly = () => {
+    /* 清掉搜尋與另外兩個勾選，不然會濾成 0 項 */
     setMSearch("");
     setSoldOnly(false);
     setCleanupOnly(false);
-    setTimeout(() => {
-      /* 記住當初上色的那一列：使用者 2 秒內把它填好後 ref 會移到下一個未填列，
-         清框若重讀 ref 會把下一列的框拿掉、原本那列的框留著 */
-      const el = firstMissRef.current;
-      if (!el) return;
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      el.style.outline = "2px solid var(--wn)";
-      el.style.outlineOffset = "2px";
-      setTimeout(() => {
-        el.style.outline = "none";
-      }, 2000);
-    }, 320);
+    missView.current = costView;
+    setMissKeys(missCost.n > 0 && !isLocked ? new Set(missCost.keys) : null);
+  };
+  const jumpToFirstMissCost = () => {
+    /* 直接打開「只看未填」再捲過去，缺哪幾項一次看完；以前只捲到第一項，下一項要回最上面再點一次 */
+    openFold("cost");
+    showMissOnly();
+    setCompPanelOpen(false);
+    scrollToSec("sec-cost");
   };
 
+  /* 跳轉：goTo("shopee","loss")＝切到蝦皮、只看虧損、虧最多的在前、捲到訂單表 */
+  const goTo = useCallback((id, to = "top", opt = {}) => {
+    if (id) setPlatform(id);
+    setJump({ to, opt });
+  }, []);
+  const showLoss = useCallback((q = "") => {
+    setSearch(q);
+    setLossOnly(true);
+    setOrderSort({ key: "net", dir: "asc" });
+    scrollToSec("sec-orders");
+  }, []);
+  const pickMonth = useCallback((ym) => {
+    setSY(String(ym).slice(0, 4));
+    setSM(String(ym).slice(5));
+    window.scrollTo(0, 0);
+  }, []);
+  /* 換平台：清掉上一頁的搜尋與篩選、回到頁首；有指定落點（jump）就照落點走 */
+  const prevPlatform = useRef(platform);
+  useEffect(() => {
+    if (prevPlatform.current !== platform) {
+      prevPlatform.current = platform;
+      setSearch("");
+      setMSearch("");
+      setLossOnly(false);
+      setSoldOnly(false);
+      setCleanupOnly(false);
+      setMissKeys(null);
+      setOrderSort({ key: "date", dir: "desc" });
+      setPosFocus(null);
+      if (!jump) window.scrollTo(0, 0);
+    }
+    if (!jump) return;
+    const { to, opt } = jump;
+    setJump(null);
+    if (to === "miss") jumpToFirstMissCost();
+    else if (platform === "pos" && (to === "loss" || to === "channels"))
+      setPosFocus({ view: to, q: opt.q || "" });
+    else if (to === "loss") showLoss(opt.q || "");
+    else window.scrollTo(0, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platform, jump]);
+
+  /* 只看虧損：勾起來先看虧最多的，取消就回到日期新到舊（跟門市那張表同一套） */
+  const setLoss = (on) => {
+    setLossOnly(on);
+    setOrderSort(on ? { key: "net", dir: "asc" } : { key: "date", dir: "desc" });
+  };
+  /* 官網、蝦皮 Hero 的「虧損 N 筆」 */
+  const showLossOrders = () => {
+    openFold("ord");
+    showLoss();
+  };
+  /* 從總覽跳過來看虧損單時，手機上收起來的訂單明細要先打開 */
+  useEffect(() => {
+    if (lossOnly) openFold("ord");
+  }, [lossOnly]);
+  /* 訂單表的捲動框：換頁、換排序、搜尋後回到第一筆；點開的明細捲進看得到的地方 */
+  const ordBox = useRef(null);
+  useEffect(() => {
+    if (ordBox.current) ordBox.current.scrollTop = 0;
+  }, [page, pageSize, dSearch, lossOnly, orderSort, sY, sM, platform]);
+  useEffect(() => {
+    if (expandedId) revealOpenRow(ordBox.current);
+  }, [expandedId]);
+  /* 自訂區間上次自動帶入的那一組；使用者改過日期就不是同一組了 */
+  const autoRange = useRef(null);
+
+  /* 畫面上「載入中」的地方：離線、連不上時改講原因，不要一直叫人等 */
+  const noCloudMsg = !online
+    ? "目前離線，連上網路後才載得到資料"
+    : sync === "error"
+    ? "連不上雲端，請重新整理；還是不行請過一陣子再開"
+    : "";
   const slD = slData?.summary;
   const spS = spData?.s;
+  const noCostOrders = isPOS
+    ? 0
+    : (currentData?.orderList || []).filter((o) => o.missCost).length;
+  /* 選了某個月、這個平台那個月沒有資料時會改看全年（effM）：要寫出來，
+     不然看起來像那個月賣了一整年的金額。樣式跟「本期沒有門市訂單」那條一樣 */
+  const noMonthNote =
+    sY !== "All" && sY !== "Custom" && sM !== "All" && effM === "All" ? (
+      <div
+        className="f0"
+        style={{
+          background: "var(--wn-dim)",
+          border: "1px solid var(--wn-bdr)",
+          borderRadius: 12,
+          padding: "10px 14px",
+          fontSize: 12,
+          color: "var(--t2)",
+          lineHeight: 1.6,
+        }}
+      >
+        <b style={{ color: "var(--wn)" }}>
+          {sY}/{sM} {isPOS ? "門市" : isSL ? "官網" : "蝦皮"}沒有資料
+        </b>
+        ，改顯示 {sY} 全年
+      </div>
+    ) : null;
 
   const accentColor = isPOS
     ? "var(--pos-accent)"
@@ -10740,11 +14061,7 @@ function ProfitCenter() {
   }, [isPOS, matrixAll, posRatios, posRecipes, posCosts]);
   const commitRatio = useCallback(
     (key, v) => {
-      if (listenerDead.current) { toast("雲端讀取中斷，請重新整理頁面後再操作", { type: "error" }); return false; }
-      if (!cReady) {
-        toast(onlineRef.current ? "雲端同步中，請稍候再設定成本率" : "目前離線，連上網路後再設定成本率", { type: "warning" });
-        return false;
-      }
+      if (!guardWrite("設定成本率")) return false;
       if (v < 0) return false;
       setPosRatios((p) => {
         const n = { ...p };
@@ -10753,7 +14070,7 @@ function ProfitCenter() {
         return n;
       });
     },
-    [cReady, toast]
+    [guardWrite]
   );
   const posRatioCard =
     isPOS && posRatioRows.length > 0 ? (
@@ -10904,6 +14221,7 @@ function ProfitCenter() {
   /* ─── 商品成本資料庫卡（官網／蝦皮／門市三處共用：手填成本＋配方編輯器＋原料庫＋備份還原） ── */
   const costMatrixCard = (
                 <div
+                  id="sec-cost"
                   className="f4"
                   style={{
                     background: "var(--s1)",
@@ -11029,52 +14347,24 @@ function ProfitCenter() {
                     </div>
                     {compPanelOpen && (
                       <>
-                        <div style={{ position: "relative", marginBottom: 8, marginTop: 8 }}>
-                          <Search
-                            size={12}
-                            color="var(--t4)"
-                            style={{
-                              position: "absolute",
-                              left: 10,
-                              top: "50%",
-                              transform: "translateY(-50%)",
-                            }}
-                          />
-                          <input
-                            type="text"
-                            value={compSearch}
-                            placeholder="搜尋組件名稱或分類..."
-                            aria-label="搜尋成本組件"
-                            onChange={(e) => setCompSearch(e.target.value)}
-                            style={{
-                              ...inp,
-                              width: "100%",
-                              maxWidth: 300,
-                              textAlign: "left",
-                              paddingLeft: 30,
-                              borderRadius: 8,
-                              padding: "7px 10px 7px 30px",
-                              fontSize: 12,
-                            }}
-                          />
-                        </div>
+                        <SearchBox
+                          value={compSearch}
+                          onChange={setCompSearch}
+                          placeholder="搜尋組件名稱或分類"
+                          label="搜尋成本組件"
+                          wrapStyle={{ maxWidth: 360, marginBottom: 8, marginTop: 8 }}
+                          inputStyle={{ fontSize: 12 }}
+                        />
                     <datalist id="comp-cats">
                       {compCats.map((c) => (
                         <option key={c} value={c} />
                       ))}
                     </datalist>
                     {compGroups
-                      .map(([cat, list]) => {
-                        const q = dCompSearch.trim().toLowerCase();
-                        const shown = q
-                          ? list.filter(
-                              ([, c]) =>
-                                c.name.toLowerCase().includes(q) ||
-                                (c.cat || "").toLowerCase().includes(q)
-                            )
-                          : list;
-                        return [cat, shown];
-                      })
+                      .map(([cat, list]) => [
+                        cat,
+                        list.filter(([, c]) => matchWords(dCompSearch, c.name, c.cat)),
+                      ])
                       .filter(([, shown]) => shown.length > 0)
                       .map(([cat, list]) => {
                         const catOpen =
@@ -11247,6 +14537,26 @@ function ProfitCenter() {
                       </div>
                         );
                       })}
+                    {/* 搜不到時以前九個分類全部消失、沒有任何字，像壞掉（E-6） */}
+                    {dCompSearch.trim() &&
+                      !Object.values(components).some((c) =>
+                        matchWords(dCompSearch, c.name, c.cat)
+                      ) && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            alignItems: "center",
+                            gap: 10,
+                            padding: "4px 0 12px",
+                            fontSize: 12,
+                            color: "var(--t3)",
+                          }}
+                        >
+                          沒有符合「{dCompSearch.trim()}」的組件
+                          <Btn onClick={() => setCompSearch("")}>清除搜尋</Btn>
+                        </div>
+                      )}
                     <div
                       className="cp-new"
                       style={{
@@ -11330,34 +14640,48 @@ function ProfitCenter() {
                       marginBottom: 14,
                     }}
                   >
-                    <div style={{ position: "relative", flex: "1 1 240px", maxWidth: 360 }}>
-                      <Search
-                        size={14}
-                        color="var(--t4)"
+                    <SearchBox
+                      value={mSearch}
+                      onChange={setMSearch}
+                      placeholder="搜尋品名或規格，例：大禹嶺 半斤"
+                      label="搜尋商品名稱或規格"
+                      wrapStyle={{ flex: "1 1 240px", maxWidth: 360 }}
+                    />
+                    {((missCost.n > 0 && !isLocked) || missKeys) && (
+                      <label
                         style={{
-                          position: "absolute",
-                          left: 12,
-                          top: "50%",
-                          transform: "translateY(-50%)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: "var(--wn)",
+                          cursor: "pointer",
+                          whiteSpace: "nowrap",
                         }}
-                      />
-                      <input
-                        type="text"
-                        placeholder="搜尋商品名稱或規格 ..."
-                        aria-label="搜尋商品名稱或規格"
-                        value={mSearch}
-                        onChange={(e) => setMSearch(e.target.value)}
-                        style={{
-                          ...inp,
-                          width: "100%",
-                          textAlign: "left",
-                          paddingLeft: 36,
-                          borderRadius: 10,
-                          padding: "10px 12px 10px 36px",
-                          fontSize: 13,
-                        }}
-                      />
-                    </div>
+                      >
+                        <input
+                          type="checkbox"
+                          checked={!!missKeys}
+                          onChange={(e) =>
+                            e.target.checked ? showMissOnly() : setMissKeys(null)
+                          }
+                          style={{ accentColor: "var(--wn)" }}
+                        />{" "}
+                        {missCost.n > 0
+                          ? `只看未填 ${missCost.n} 項${
+                              missCost.share >= 0.0005
+                                ? `（佔營收 ${(missCost.share * 100).toFixed(1)}%）`
+                                : ""
+                            }`
+                          : "只看剛填好的"}
+                      </label>
+                    )}
+                    {sureItems.length > 1 && (
+                      <Btn v="primary" onClick={askApplySure}>
+                        套用可靠的 {sureItems.length} 項
+                      </Btn>
+                    )}
                     <label
                       style={{
                         display: "flex",
@@ -11373,7 +14697,11 @@ function ProfitCenter() {
                       <input
                         type="checkbox"
                         checked={cleanupOnly}
-                        onChange={(e) => setCleanupOnly(e.target.checked)}
+                        onChange={(e) => {
+                          setCleanupOnly(e.target.checked);
+                          /* 跟「只看未填」沒有交集，兩個一起勾會是空的 */
+                          setMissKeys(null);
+                        }}
                         style={{ accentColor: "var(--wn)" }}
                       />{" "}
                       只看可清理（180 天未售／無紀錄）
@@ -11404,636 +14732,34 @@ function ProfitCenter() {
                       </Btn>
                     )}
                   </div>
-                  <div
-                    style={{
-                      overflowX: "auto",
-                      overflowY: "auto",
-                      maxHeight: 480,
-                      border: "1px solid var(--s3)",
-                      borderRadius: 12,
-                    }}
-                  >
-                    {/* 手機隱藏銷量／毛利貢獻／毛利率，留商品名稱·規格·單位成本（補成本才是手機會做的事） */}
-                    <table
-                      className="tb-cost"
-                      style={{
-                        width: "100%",
-                        borderCollapse: "collapse",
-                        minWidth: 760,
-                      }}
-                    >
-                      <thead>
-                        <tr>
-                          <SortTh
-                            sortKey="name"
-                            currentSort={costSort}
-                            onSort={(k) =>
-                              setCostSort((p) => ({
-                                key: k,
-                                dir:
-                                  p.key === k
-                                    ? p.dir === "desc"
-                                      ? "asc"
-                                      : "desc"
-                                    : "desc",
-                              }))
-                            }
-                          >
-                            商品名稱
-                          </SortTh>
-                          <th scope="col" style={{ ...th, textAlign: "left" }}>
-                            規格
-                          </th>
-                          <SortTh
-                            sortKey="soldQty"
-                            currentSort={costSort}
-                            onSort={(k) =>
-                              setCostSort((p) => ({
-                                key: k,
-                                dir:
-                                  p.key === k
-                                    ? p.dir === "desc"
-                                      ? "asc"
-                                      : "desc"
-                                    : "desc",
-                              }))
-                            }
-                            align="right"
-                          >
-                            銷量
-                          </SortTh>
-                          <SortTh
-                            sortKey="profit"
-                            currentSort={costSort}
-                            onSort={(k) =>
-                              setCostSort((p) => ({
-                                key: k,
-                                dir:
-                                  p.key === k
-                                    ? p.dir === "desc"
-                                      ? "asc"
-                                      : "desc"
-                                    : "desc",
-                              }))
-                            }
-                            align="right"
-                          >
-                            {/* 三平台一律＝營收−商品成本（未扣通路費／營業費／稅）；以前叫「淨利貢獻」
-                                但官網門市其實是毛利、蝦皮又多扣了營業費與稅（F26） */}
-                            <span title="營收−商品成本（未扣通路費、營業費、稅）">毛利貢獻</span>
-                          </SortTh>
-                          <SortTh
-                            sortKey="margin"
-                            currentSort={costSort}
-                            onSort={(k) =>
-                              setCostSort((p) => ({
-                                key: k,
-                                dir:
-                                  p.key === k
-                                    ? p.dir === "desc"
-                                      ? "asc"
-                                      : "desc"
-                                    : "desc",
-                              }))
-                            }
-                            align="right"
-                          >
-                            毛利率
-                          </SortTh>
-                          <SortTh
-                            sortKey="cost"
-                            currentSort={costSort}
-                            onSort={(k) =>
-                              setCostSort((p) => ({
-                                key: k,
-                                dir:
-                                  p.key === k
-                                    ? p.dir === "desc"
-                                      ? "asc"
-                                      : "desc"
-                                    : "desc",
-                              }))
-                            }
-                            align="right"
-                          >
-                            單位成本
-                          </SortTh>
-                          <th
-                            scope="col"
-                            aria-label="配方與刪除"
-                            style={{ ...th, textAlign: "center", width: 52 }}
-                          ></th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {!matrixList.length ? (
-                          <tr>
-                            <td
-                              colSpan={7}
-                              style={{
-                                ...td2,
-                                textAlign: "center",
-                                color: "var(--t3)",
-                                padding: 40,
-                              }}
-                            >
-                              {/* 被搜尋／篩選濾光，跟真的沒資料分開講 */}
-                              {matrixAll.length ? "找不到符合條件的商品" : "尚無商品資料"}
-                            </td>
-                          </tr>
-                        ) : (
-                          (() => {
-                            let missFound = false;
-                            return matrixList.map((p) => {
-                              const miss = missCost.keys.has(p.key),
-                                hs = p.soldQty > 0;
-                              const isFirstMiss = miss && !missFound;
-                              if (isFirstMiss) missFound = true;
-                              const profitVal =
-                                p.profitContribution ?? p.estProfit ?? 0;
-                              const gmVal =
-                                p.totalRevenue > 0
-                                  ? (p.totalRevenue - p.totalCost) /
-                                    p.totalRevenue
-                                  : null;
-                              const hasRecipe =
-                                Array.isArray(recipes[p.key]) &&
-                                recipes[p.key].length > 0;
-                              return (
-                                <React.Fragment key={p.key}>
-                                <tr
-                                  ref={isFirstMiss ? firstMissRef : undefined}
-                                  className={miss && hs ? "rw" : ""}
-                                >
-                                  <td
-                                    style={{
-                                      ...td2,
-                                      fontWeight: 600,
-                                      maxWidth: 260,
-                                      overflow: "hidden",
-                                    }}
-                                    title={p.name}
-                                  >
-                                    <div
-                                      style={{
-                                        whiteSpace: "nowrap",
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                      }}
-                                    >
-                                      {/* 全部都是滿額贈送出去的（0 元）：毛利貢獻是負的成本，標出來免得看成賠錢商品（2026-11-03 稽核） */}
-                                      {p.soldQty > 0 && p.paidQty === 0 && (
-                                        <span
-                                          style={{
-                                            fontSize: 10,
-                                            fontWeight: 700,
-                                            color: "var(--t3)",
-                                            border: "1px solid var(--s3)",
-                                            borderRadius: 4,
-                                            padding: "0 4px",
-                                            marginRight: 6,
-                                          }}
-                                        >
-                                          贈品
-                                        </span>
-                                      )}
-                                      {p.name}
-                                    </div>
-                                    {/* 手機：規格寫在品名下面（規格欄收起來） */}
-                                    {p.option && p.option !== "標準規格" ? (
-                                      <div className="m-only cost-opt">{p.option}</div>
-                                    ) : null}
-                                    {p.stale && (
-                                      <div
-                                        style={{
-                                          fontSize: 10,
-                                          fontWeight: 700,
-                                          marginTop: 2,
-                                          whiteSpace: "nowrap",
-                                          color: p.neverSold
-                                            ? "var(--t3)"
-                                            : "var(--wn)",
-                                        }}
-                                      >
-                                        {p.neverSold
-                                          ? "無銷售紀錄"
-                                          : `久未售出・最後 ${p.lastSold}（${p.staleDays} 天前）`}
-                                      </div>
-                                    )}
-                                    {p.excludedOnly && (
-                                      <div
-                                        style={{
-                                          fontSize: 10,
-                                          fontWeight: 700,
-                                          marginTop: 2,
-                                          whiteSpace: "nowrap",
-                                          color: "var(--t3)",
-                                        }}
-                                        title="這支只在「未計入 KPI」的通路賣出：不算進本期毛利，但鎖定時會一起凍結，成本照樣要填"
-                                      >
-                                        只在未計入通路賣出
-                                      </div>
-                                    )}
-                                  </td>
-                                  <td
-                                    style={{
-                                      ...td2,
-                                      color: "var(--t3)",
-                                      fontSize: 12,
-                                    }}
-                                  >
-                                    {p.option}
-                                  </td>
-                                  <td
-                                    style={{
-                                      ...td2,
-                                      textAlign: "right",
-                                      fontWeight: 700,
-                                      fontFamily: mono,
-                                    }}
-                                  >
-                                    {p.soldQty}
-                                  </td>
-                                  <td
-                                    style={{
-                                      ...td2,
-                                      textAlign: "right",
-                                      fontWeight: 700,
-                                      fontFamily: mono,
-                                      color:
-                                        profitVal >= 0
-                                          ? "var(--up)"
-                                          : "var(--dn)",
-                                    }}
-                                  >
-                                    {fmt$(profitVal)}
-                                  </td>
-                                  <td
-                                    style={{
-                                      ...td2,
-                                      textAlign: "right",
-                                      fontWeight: 600,
-                                      fontFamily: mono,
-                                      color:
-                                        gmVal === null
-                                          ? "var(--t4)"
-                                          : gmVal < 0
-                                          ? "var(--dn)"
-                                          : gmVal < 0.35
-                                          ? "var(--wn)"
-                                          : "var(--t1)",
-                                    }}
-                                  >
-                                    {gmVal === null ? "—" : fmtP(gmVal)}
-                                  </td>
-                                  <td style={{ ...td2, textAlign: "right" }}>
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        alignItems: "center",
-                                        justifyContent: "flex-end",
-                                        gap: 4,
-                                      }}
-                                    >
-                                      {/* 未填成本的列：輸入框本身已經是橘框＋「—」佔位，前面不再多放一個橘色「—」
-                                          （兩個破折號並排）（2026-11-12 掃描） */}
-                                      {/* 掛了率的門市鍵：標「估 X%」但輸入框保留——填了手填成本，
-                                          率自動失效（優先序：配方 > 手填 > 率） */}
-                                      {isPOS &&
-                                        Number(posRatios[p.key]) > 0 &&
-                                        !hasRecipe &&
-                                        !(Number(costs[p.key]) > 0) && (
-                                          <span
-                                            title="目前用成本率估算（上方「泛稱品項成本率」卡調整）。在右邊填入單位成本即可改用真成本，率自動失效"
-                                            style={{
-                                              fontFamily: mono,
-                                              fontWeight: 700,
-                                              fontSize: 11,
-                                              color: "var(--wn)",
-                                              whiteSpace: "nowrap",
-                                            }}
-                                          >
-                                            估 {Number(posRatios[p.key])}%
-                                          </span>
-                                        )}
-                                      {hasRecipe ? (
-                                        <span
-                                          role="button"
-                                          tabIndex={0}
-                                          title="配方計算值——點擊編輯配方"
-                                          onClick={() =>
-                                            setRecipeEditKey(
-                                              recipeEditKey === p.key
-                                                ? null
-                                                : p.key
-                                            )
-                                          }
-                                          onKeyDown={(e) => {
-                                            if (
-                                              e.key === "Enter" ||
-                                              e.key === " "
-                                            ) {
-                                              e.preventDefault();
-                                              setRecipeEditKey(
-                                                recipeEditKey === p.key
-                                                  ? null
-                                                  : p.key
-                                              );
-                                            }
-                                          }}
-                                          style={{
-                                            fontFamily: mono,
-                                            fontWeight: 700,
-                                            fontSize: 13,
-                                            color: "var(--accent-text)",
-                                            cursor: "pointer",
-                                            whiteSpace: "nowrap",
-                                            display: "inline-flex",
-                                            alignItems: "center",
-                                            minHeight: 24,
-                                          }}
-                                        >
-                                          {fmt$d(costsEff[p.key])}
-                                          <span
-                                            className="m-hide"
-                                            style={{
-                                              fontSize: 10,
-                                              marginLeft: 4,
-                                              color: "var(--t3)",
-                                              fontWeight: 600,
-                                            }}
-                                          >
-                                            配方
-                                          </span>
-                                        </span>
-                                      ) : (
-                                        <CostInput
-                                          costKey={p.key}
-                                          label={`${p.name} ${
-                                            p.option || ""
-                                          } 單位成本`}
-                                          value={costs[p.key]}
-                                          miss={miss}
-                                          onCommit={commitCost}
-                                        />
-                                      )}
-                                    </div>
-                                  </td>
-                                  <td style={{ ...td2, textAlign: "center" }}>
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        gap: 2,
-                                        justifyContent: "center",
-                                      }}
-                                    >
-                                      <Btn
-                                        v="ghost"
-                                        aria-label={`編輯 ${p.name} 的配方`}
-                                        title="配方（組件×用量）"
-                                        onClick={() =>
-                                          setRecipeEditKey(
-                                            recipeEditKey === p.key
-                                              ? null
-                                              : p.key
-                                          )
-                                        }
-                                        style={iconBtn}
-                                      >
-                                        <Layers
-                                          size={12}
-                                          color={
-                                            hasRecipe
-                                              ? "var(--accent-text)"
-                                              : "var(--t3)"
-                                          }
-                                        />
-                                      </Btn>
-                                      <Btn
-                                        v="ghost"
-                                        /* 刪除在手機收起來（同「重置本期」：破壞性操作用電腦做） */
-                                        className="m-hide"
-                                        aria-label={`刪除 ${p.name} 的成本設定`}
-                                        onClick={() =>
-                                          guardWrite() &&
-                                          setConfirmBox({
-                                            title: "刪除成本設定",
-                                            message: `確定刪除「${p.name}${
-                                              p.option &&
-                                              p.option !== "標準規格"
-                                                ? `（${p.option}）`
-                                                : ""
-                                            }」的手填單位成本？${
-                                              hasRecipe
-                                                ? "\n（此商品掛有配方，配方不受影響、仍以配方計算）"
-                                                : ""
-                                            }`,
-                                            danger: true,
-                                            onOk: () => {
-                                              /* functional update：確認框開著期間若有遠端同步／復原改動，不要用過期閉包蓋回去 */
-                                              setCosts((prev) => {
-                                                const n = { ...prev };
-                                                delete n[p.key];
-                                                return n;
-                                              });
-                                            },
-                                          })
-                                        }
-                                        style={iconBtn}
-                                      >
-                                        <Trash2 size={12} color="var(--t3)" />
-                                      </Btn>
-                                    </div>
-                                  </td>
-                                </tr>
-                                {recipeEditKey === p.key && (
-                                  <tr id="recipe-editor-row">
-                                    <td
-                                      colSpan={7}
-                                      style={{
-                                        ...td2,
-                                        background: "var(--s2)",
-                                        padding: "14px 18px",
-                                      }}
-                                    >
-                                      <div
-                                        style={{
-                                          fontSize: 12,
-                                          fontWeight: 700,
-                                          color: "var(--t1)",
-                                          marginBottom: 8,
-                                        }}
-                                      >
-                                        配方：{p.name}
-                                        {p.option && p.option !== "標準規格"
-                                          ? `（${p.option}）`
-                                          : ""}
-                                        <span
-                                          style={{
-                                            color: "var(--t3)",
-                                            fontWeight: 500,
-                                            marginLeft: 8,
-                                            fontSize: 11,
-                                          }}
-                                        >
-                                          單位成本＝各組件單價×用量加總
-                                        </span>
-                                      </div>
-                                      {(recipes[p.key] || []).map((l, li) => {
-                                        const comp = components[l.compId];
-                                        return (
-                                          <div
-                                            key={li}
-                                            /* rcp-line／rcp-name：手機上一條組件拆兩行（名稱一行、用量與小計一行）。
-                                               不換行的話這一行最少要 364px，會把整張成本表撐寬、要左右滑 */
-                                            className="rcp-line"
-                                            style={{
-                                              display: "flex",
-                                              alignItems: "center",
-                                              gap: 8,
-                                              padding: "3px 0",
-                                              fontSize: 12,
-                                            }}
-                                          >
-                                            <span
-                                              className="rcp-name"
-                                              style={{
-                                                minWidth: 150,
-                                                color: comp
-                                                  ? "var(--t1)"
-                                                  : "var(--dn)",
-                                                fontWeight: 600,
-                                              }}
-                                            >
-                                              {comp
-                                                ? comp.name
-                                                : "（組件已刪除，成本以 0 計）"}
-                                            </span>
-                                            <span
-                                              style={{
-                                                color: "var(--t4)",
-                                                fontSize: 11,
-                                              }}
-                                            >
-                                              ×
-                                            </span>
-                                            <FpInput
-                                              field={li}
-                                              label="用量"
-                                              value={l.qty}
-                                              onCommit={(idx, v) =>
-                                                setRecipeLine(p.key, idx, {
-                                                  qty: Number(v) || 0,
-                                                })
-                                              }
-                                            />
-                                            <span
-                                              style={{
-                                                fontFamily: mono,
-                                                color: "var(--t2)",
-                                                fontSize: 11,
-                                                minWidth: 88,
-                                                textAlign: "right",
-                                              }}
-                                            >
-                                              ={" "}
-                                              {fmt$d(
-                                                (Number(comp?.price) || 0) *
-                                                  (Number(l.qty) || 0)
-                                              )}
-                                            </span>
-                                            <Btn
-                                              v="ghost"
-                                              aria-label="移除此組件"
-                                              onClick={() =>
-                                                setRecipeLine(p.key, li, null)
-                                              }
-                                              style={iconBtn}
-                                            >
-                                              <X
-                                                size={12}
-                                                color="var(--t3)"
-                                              />
-                                            </Btn>
-                                          </div>
-                                        );
-                                      })}
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          gap: 8,
-                                          marginTop: 8,
-                                          flexWrap: "wrap",
-                                        }}
-                                      >
-                                        <CompPicker
-                                          compGroups={compGroups}
-                                          onPick={(id) =>
-                                            addRecipeLine(p.key, id)
-                                          }
-                                        />
-                                        <span
-                                          style={{
-                                            fontFamily: mono,
-                                            fontWeight: 800,
-                                            fontSize: 13,
-                                            color: "var(--accent-text)",
-                                            marginLeft: "auto",
-                                          }}
-                                        >
-                                          合計{" "}
-                                          {fmt$d(
-                                            recipeCost(
-                                              recipes[p.key],
-                                              components
-                                            )
-                                          )}
-                                        </span>
-                                        {(recipes[p.key] || []).length > 0 && (
-                                          <Btn
-                                            v="danger"
-                                            onClick={() =>
-                                              removeRecipe(p.key)
-                                            }
-                                            style={{ fontSize: 10 }}
-                                          >
-                                            移除配方
-                                          </Btn>
-                                        )}
-                                        <Btn
-                                          onClick={() =>
-                                            setRecipeEditKey(null)
-                                          }
-                                          style={{ fontSize: 10 }}
-                                        >
-                                          完成
-                                        </Btn>
-                                      </div>
-                                      {Object.keys(components).length ===
-                                        0 && (
-                                        <div
-                                          style={{
-                                            fontSize: 11,
-                                            color: "var(--wn)",
-                                            marginTop: 6,
-                                          }}
-                                        >
-                                          原料庫還沒有組件——先在上方「原料庫」新增（例：高山茶
-                                          150g、茶包袋、禮盒A、提袋）
-                                        </div>
-                                      )}
-                                    </td>
-                                  </tr>
-                                )}
-                                </React.Fragment>
-                              );
-                            });
-                          })()
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
+                  <CostTable
+                    rows={matrixList}
+                    viewKey={[
+                      costView, dMSearch, costSort.key, costSort.dir, cleanupOnly, soldOnly, !!missKeys,
+                    ].join("|")}
+                    noData={!matrixAll.length}
+                    query={dMSearch.trim()}
+                    onClear={clearCostFilters}
+                    sort={costSort}
+                    onSort={sortCost}
+                    missSet={missCost.keys}
+                    locked={isLocked}
+                    costs={costs}
+                    costsEff={costsEff}
+                    recipes={recipes}
+                    components={components}
+                    compGroups={compGroups}
+                    ratios={isPOS ? posRatios : null}
+                    suggest={suggest}
+                    editKey={recipeEditKey}
+                    onEdit={editRecipe}
+                    onCost={commitCost}
+                    onLine={setRecipeLine}
+                    onAddLine={addRecipeLine}
+                    onRemoveRecipe={removeRecipe}
+                    onDelete={askDeleteCost}
+                    onApply={applySuggest}
+                  />
                   </Fold>
                 </div>
   );
@@ -12215,6 +14941,18 @@ function ProfitCenter() {
                   setSM("All");
                   return;
                 }
+                /* 改選「自訂區間」先帶入正在看的期間：數字不會跳，只要改要動的那一格。
+                   之前自己填過的區間照留；上次是自動帶入或用 FY 換算來的才覆蓋 */
+                if (
+                  v === "Custom" &&
+                  sY !== "Custom" &&
+                  ((!range.from && !range.to) ||
+                    range === autoRange.current ||
+                    fyOfRange(range) !== null)
+                ) {
+                  autoRange.current = rangeOfPeriod(sY, effM, aY);
+                  setRange(autoRange.current);
+                }
                 setSY(v);
                 setSM("All");
               }}
@@ -12334,9 +15072,7 @@ function ProfitCenter() {
                 className="imp-zone"
                 role="button"
                 tabIndex={0}
-                aria-label={`匯入${
-                  isPOS ? "門市" : isSL ? "官網" : "蝦皮"
-                }報表檔案（點擊或拖曳）`}
+                aria-label="匯入報表檔案（點擊或拖曳）"
                 onClick={() => fRef.current._fileInput?.click()}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -12352,13 +15088,11 @@ function ProfitCenter() {
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOver(false);
-                  /* 門市可一次拖兩份（交易明細＋訂單明細），依序解析 */
-                  const fs = Array.from(e.dataTransfer.files || []);
-                  fs.forEach((f, i) => setTimeout(() => processFile(f), i * 60));
+                  processFiles(e.dataTransfer.files);
                 }}
                 style={{
                   border: `1.5px dashed ${
-                    dragOver ? accentColor : "var(--s4)"
+                    dragOver || posWait ? accentColor : "var(--s4)"
                   }`,
                   borderRadius: 12,
                   padding: "18px 12px",
@@ -12374,7 +15108,7 @@ function ProfitCenter() {
                   }}
                   type="file"
                   accept=".csv,.xlsx,.xls"
-                  multiple={isPOS}
+                  multiple
                   onChange={handleFile}
                   style={{ display: "none" }}
                 />
@@ -12387,12 +15121,50 @@ function ProfitCenter() {
                     color: "var(--t2)",
                   }}
                 >
-                  匯入{isPOS ? "門市" : isSL ? "官網" : "蝦皮"}報表
+                  {impBusy
+                    ? "讀取中…"
+                    : posWait
+                    ? `還差門市${POS_FILE[posWait.kind === "trans" ? "orders" : "trans"]}`
+                    : "匯入報表"}
                 </div>
                 <div style={{ fontSize: 10, color: "var(--t3)", marginTop: 2 }}>
-                  {isPOS ? "交易明細＋POS訂單明細（兩份）" : "CSV · XLSX · 拖曳"}
+                  {posWait
+                    ? `✓ ${POS_FILE[posWait.kind]}已收到${
+                        posWait.range ? `（${posWait.range}）` : ""
+                      }`
+                    : "三平台報表可以一起拖進來"}
                 </div>
+                {isPOS && !posWait && (
+                  <div style={{ fontSize: 10, color: "var(--t3)", marginTop: 2 }}>
+                    要交易明細＋訂單明細
+                  </div>
+                )}
               </div>
+              {posWait && (
+                <Btn
+                  className="imp-res"
+                  onClick={() => {
+                    posStage.current = { trans: null, orders: null };
+                    setPosWait(null);
+                  }}
+                  style={{ justifyContent: "center", fontSize: 10 }}
+                >
+                  取消等待
+                </Btn>
+              )}
+              <ImportResult
+                res={impLast[platform]}
+                filled={(k) =>
+                  Number(costsEff[k]) > 0 || (isPOS && Number(posRatios[k]) > 0)
+                }
+                onToggle={() =>
+                  setImpLast((p) => ({
+                    ...p,
+                    [platform]: { ...p[platform], open: !p[platform].open },
+                  }))
+                }
+                onFix={(ym) => goFixCost(platform, ym)}
+              />
               {currentData && (
                 <div
                   style={{
@@ -12525,7 +15297,8 @@ function ProfitCenter() {
                   : [{ l: "淨利目標", n: "targetNet" }]
                 ).map((item) => (
                   <div
-                    key={item.n}
+                    /* 官網跟蝦皮的欄位同名：不帶平台會沿用同一個輸入框，正在打的數字會存到另一個平台 */
+                    key={`${platform}-${item.n}`}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -12590,6 +15363,8 @@ function ProfitCenter() {
                   color="var(--purple)"
                   values={commissions}
                   onUpdate={handleComm}
+                  onBad={commNeg}
+                  onCleared={commCleared}
                   selYear={sY}
                   selMonth={effM}
                   range={range}
@@ -12603,6 +15378,11 @@ function ProfitCenter() {
                 <Btn
                   onClick={() => {
                     if (!guardWrite()) return;
+                    /* 跟鎖定鈕同一道檢查：只清單一月份。跨月會把已鎖月份的當時成本一起清掉，重匯也救不回 */
+                    if (sY === "All" || sY === "Custom" || effM === "All") {
+                      toast("請先切換到單一月份再重置", { type: "warning" });
+                      return;
+                    }
                     const src = isPOS ? posOrders : isSL ? slOrders : spOrders;
                     const toDelete = Object.keys(src).filter((k) =>
                       inPeriod(String(src[k].date || ""))
@@ -12613,14 +15393,9 @@ function ProfitCenter() {
                     }
                     /* 用 effM（實際生效的月份）而非 sM，否則會出現
                        「說要清 7 月、實際清全年」的誤導 */
-                    const periodLabel =
-                      sY === "Custom"
-                        ? `${range.from || "起"} ～ ${range.to || "迄"}`
-                        : sY === "All"
-                        ? "歷年"
-                        : effM === "All"
-                        ? `${sY} 年`
-                        : `${sY}/${effM}`;
+                    const periodLabel = `${sY}/${effM}`;
+                    /* 數真的鎖過的張數：以前看「整期都鎖了」才提醒，混一張沒鎖的就不提醒了 */
+                    const lockedN = toDelete.filter((k) => src[k].snapshotFeeParams).length;
                     setConfirmBox({
                       title: "重置本期訂單",
                       message: `將清除「${periodLabel}」的${
@@ -12628,8 +15403,8 @@ function ProfitCenter() {
                       }訂單共 ${
                         toDelete.length
                       } 筆。\n清除後 10 秒內可在右下角通知按「復原」，或重新匯入該期報表。${
-                        isLocked
-                          ? "\n注意：本期已鎖定快照，清除後快照設定將一併移除。"
+                        lockedN
+                          ? `\n其中 ${lockedN} 筆已鎖定，當時的成本與營業費率會一起消失；超過 10 秒就算重匯報表也救不回來。`
                           : ""
                       }`,
                       danger: true,
@@ -12717,9 +15492,11 @@ function ProfitCenter() {
                     color: "var(--wn)",
                   }}
                 >
-                  {online
-                    ? "雲端同步中：先顯示這台裝置的暫存，數字可能還沒更新"
-                    : "目前離線：顯示的是這台裝置的暫存（只有最近幾個月），數字可能不是最新"}
+                  {!online
+                    ? "目前離線：顯示的是這台裝置的暫存（只有最近幾個月），數字可能不是最新"
+                    : sync === "error"
+                    ? "連不上雲端：顯示的是這台裝置的暫存（只有最近幾個月）。請重新整理；還是不行請過一陣子再開"
+                    : "雲端同步中：先顯示這台裝置的暫存，數字可能還沒更新"}
                 </div>
               )}
             {/* 主內容區單獨包一層邊界：切換平台時 key 變動＝自動重置錯誤狀態 */}
@@ -12727,7 +15504,8 @@ function ProfitCenter() {
             {isOverview ? (
               <OverviewDashboard
                 syncing={!cReady}
-                offline={!online}
+                /* 載不到的原因（離線／連不上），空字串＝還在下載 */
+                offline={noCloudMsg}
                 slData={slData}
                 spData={spData}
                 posData={posData}
@@ -12743,7 +15521,8 @@ function ProfitCenter() {
                 sY={sY}
                 sM={effM}
                 range={range}
-                onNavigate={(id) => setPlatform(id)}
+                onNavigate={goTo}
+                onPickMonth={pickMonth}
               />
             ) : !currentData ? (
               <div
@@ -12766,9 +15545,7 @@ function ProfitCenter() {
                 >
                   {cReady
                     ? `還沒有${isPOS ? "門市" : isSL ? "官網" : "蝦皮"}訂單資料`
-                    : online
-                    ? "雲端資料載入中…"
-                    : "目前離線，連上網路後才載得到資料"}
+                    : noCloudMsg || "雲端資料載入中…"}
                 </div>
                 {cReady && (
                   <div style={{ fontSize: 12, color: "var(--t3)" }}>
@@ -12780,6 +15557,7 @@ function ProfitCenter() {
               </div>
             ) : isPOS ? (
               <>
+                {noMonthNote}
                 <POSDashboard
                   data={posData}
                   included={posIncluded}
@@ -12805,6 +15583,8 @@ function ProfitCenter() {
                   sM={effM}
                   onToggleInvoice={togglePosInvoice}
                   onExported={() => toast("報表已匯出", { type: "success" })}
+                  focusReq={posFocus}
+                  onFocusDone={() => setPosFocus(null)}
                   periodLabel={
                     sY === "Custom"
                       ? `${range.from || "起"}~${range.to || "迄"}`
@@ -12820,6 +15600,7 @@ function ProfitCenter() {
               </>
             ) : (
               <>
+                {noMonthNote}
                 {/* 本期零筆提示：區分「沒匯資料/期間選錯」與「業績歸零」，
                     避免全 0 的 KPI 被誤讀成真實警訊 */}
                 {((isSL && slD && slD.valid === 0) ||
@@ -12926,6 +15707,13 @@ function ProfitCenter() {
                               : `快照 營業費 ${pct(
                                   snapParams.list[0].opExpense
                                 )}・稅 ${pct(snapParams.list[0].tax)}`}
+                          </Tag>
+                        )}
+                        {liveFeeTag}
+                        {/* 點了直接到訂單表看虧損的那幾筆，虧最多的在前（三頁一樣） */}
+                        {slData.lossCount > 0 && (
+                          <Tag v="bad" style={{ cursor: "pointer" }} onClick={showLossOrders}>
+                            虧損 {slData.lossCount} 筆
                           </Tag>
                         )}
                         {slD.valid > 0 && (
@@ -13161,7 +15949,7 @@ function ProfitCenter() {
                     <div className="g4 f2">
                       {[
                         {
-                          l: "精準營收基底",
+                          l: "營收", // 三頁同一個叫法
                           m: "m-hide", // 手機上方「本期營收」就是這個數字
                           v: fmt$(slD.rev),
                           c: "var(--t1)",
@@ -13268,7 +16056,7 @@ function ProfitCenter() {
                           v: fmt$(slD.net / (slD.valid || 1)),
                           c: slD.net >= 0 ? "var(--up)" : "var(--dn)",
                           ic: <PieChart size={13} />,
-                          tip: "淨利 ÷ 有效訂單：平均每筆訂單實際貢獻盈餘",
+                          tip: "淨利 ÷ 訂單數：平均每筆訂單實際貢獻盈餘",
                         },
                         {
                           l: "通路總成本佔比",
@@ -13377,10 +16165,10 @@ function ProfitCenter() {
                     <div className="g3 f3">
                       {[
                         {
-                          l: "平均客單價 AOV",
+                          l: "客單價",
                           v: fmt$(slD.rev / (slD.valid || 1)),
                           c: "var(--t1)",
-                          tip: "營收 ÷ 有效訂單（含運費收入）",
+                          tip: "營收 ÷ 訂單數（含運費收入）",
                         },
                         {
                           l: "加購品營收",
@@ -13397,7 +16185,7 @@ function ProfitCenter() {
                           ),
                           c: "var(--kpi-info)",
                           h: `有加購的訂單 ${slD.addOnOrders}/${slD.valid} 筆`,
-                          tip: "每月加價購檔期成效：有加購的訂單 ÷ 有效訂單",
+                          tip: "每月加價購檔期成效：有加購的訂單 ÷ 訂單數",
                         },
                       ].map((k, i) => (
                         <div
@@ -13513,6 +16301,13 @@ function ProfitCenter() {
                                 )}・稅 ${pct(snapParams.list[0].tax)}`}
                           </Tag>
                         )}
+                        {liveFeeTag}
+                        {/* 點了直接到訂單表看虧損的那幾筆，虧最多的在前（三頁一樣） */}
+                        {spS.lossN > 0 && (
+                          <Tag v="bad" style={{ cursor: "pointer" }} onClick={showLossOrders}>
+                            虧損 {spS.lossN} 筆
+                          </Tag>
+                        )}
                         {spS.comm > 0 && (
                           <Tag v="warn">
                             <Users size={10} /> 已扣分潤 {fmt$(spS.comm)}
@@ -13619,7 +16414,8 @@ function ProfitCenter() {
                             目標 {fmtP(spS.targetNet)}
                             {spS.validN > 0 && (
                               <>
-                                　差距{" "}
+                                {/* 全形空格要用括號包起來，寫在行首會被吃掉、變成「10.00%差距」 */}
+                                {"　"}差距{" "}
                                 <span
                                   style={{
                                     color:
@@ -13738,12 +16534,11 @@ function ProfitCenter() {
                     <div className="g4 f2">
                       {[
                         {
-                          l: "精準營收基底",
+                          l: "營收", // 三頁同一個叫法
                           v: fmt$(spS.tG),
                           c: "var(--t1)",
-                          h: `賣場券 ${fmt$(spS.tV)} 已含於此 ｜ 手續費 -${fmt$(
-                            spS.tF
-                          )}`,
+                          /* 報表的商品總價本來就是扣券後的金額，三處（這裡、明細、匯出）都寫「已扣」 */
+                          h: segs(`已扣賣場券 ${fmt$(spS.tV)}`, `手續費 -${fmt$(spS.tF)}`),
                         },
                         {
                           l: "預估總入帳",
@@ -13762,16 +16557,13 @@ function ProfitCenter() {
                           m: "m-hide", // 手機上方「最終結算淨利」就是這個數字
                           tip: "營收−手續費−成本−營業費−稅−分潤；與上方「最終結算淨利」同一個數字，不是蝦皮撥款金額",
                           v: fmt$(spS.afterComm),
-                          c:
-                            spS.afterComm >= 0
-                              ? "var(--sp-accent)"
-                              : "var(--dn)",
+                          /* 賺綠虧紅、一般外框：以前賺錢也是橘紅字加橘紅框，看起來像在警告 */
+                          c: spS.afterComm >= 0 ? "var(--up)" : "var(--dn)",
                           h:
                             spS.comm > 0
                               ? `-${fmt$(spS.comm)} 分潤`
                               : `淨利率 ${fmtP(spS.netMargin)}`,
                           hc: spS.comm > 0 ? "var(--purple)" : "var(--t3)",
-                          border: "var(--sp-accent)",
                         },
                       ].map((k, i) => (
                         <div
@@ -13780,12 +16572,9 @@ function ProfitCenter() {
                           title={k.tip}
                           style={{
                             background: "var(--s1)",
-                            border: `1px solid ${k.border || "var(--s3)"}`,
+                            border: "1px solid var(--s3)",
                             borderRadius: 14,
                             padding: "22px 24px",
-                            borderLeft: k.border
-                              ? `3px solid ${k.border}`
-                              : undefined,
                           }}
                         >
                           <Lbl>{k.l}</Lbl>
@@ -13876,7 +16665,10 @@ function ProfitCenter() {
                               ? "低於下限 0.8%，本期幾乎未配券（確認檔期是否漏配）"
                               : roundRate(spS.voucherRate) <= 0.015
                               ? "✓ 在目標範圍 0.8–1.5% 內"
-                              : "注意：接近警戒線 2.5%",
+                              : /* 2% 以上才算接近警戒線；1.64% 離 2.5% 還遠 */
+                              roundRate(spS.voucherRate) >= 0.02
+                              ? "注意：接近警戒線 2.5%"
+                              : "略高於目標 0.8–1.5%，還沒到警戒線 2.5%",
                         },
                         {
                           /* 2026-10-08 老闆選 B：由商品毛利帶 65–68（警戒 63）減實測通路費 17.5% 推導——
@@ -13953,7 +16745,7 @@ function ProfitCenter() {
                     <div className="g3 f3">
                       {[
                         {
-                          l: "平均客單價 AOV",
+                          l: "客單價",
                           v: fmt$(spS.avgAOV),
                           c: "var(--t1)",
                           tip: "優惠券門檻設計的錨點指標（含補貼還原）",
@@ -14027,6 +16819,7 @@ function ProfitCenter() {
 
                 {/* ── Order Table ── */}
                 <div
+                  id="sec-orders"
                   className="f5"
                   style={{
                     background: "var(--s1)",
@@ -14082,6 +16875,12 @@ function ProfitCenter() {
                       >
                         虧損 {isSL ? slData?.lossCount : spS?.lossN} 筆
                       </span>
+                      {/* 缺成本的單算不出賺賠，另外寫筆數（跟門市一樣） */}
+                      {noCostOrders > 0 && (
+                        <span style={{ fontSize: 11, color: "var(--wn)" }}>
+                          缺成本 {noCostOrders} 筆
+                        </span>
+                      )}
                     </div>
                     <div
                       style={{
@@ -14094,32 +16893,12 @@ function ProfitCenter() {
                       <Btn onClick={expReport}>
                         <Download size={12} /> 匯出報表
                       </Btn>
-                      <div className="m-full" style={{ position: "relative" }}>
-                        <Search
-                          size={13}
-                          color="var(--t4)"
-                          style={{
-                            position: "absolute",
-                            left: 10,
-                            top: "50%",
-                            transform: "translateY(-50%)",
-                          }}
-                        />
-                        <input
-                          type="text"
-                          placeholder="搜尋單號或商品..."
-                          aria-label="搜尋單號或商品"
+                      <div className="m-full" style={{ width: 260 }}>
+                        <SearchBox
                           value={search}
-                          onChange={(e) => setSearch(e.target.value)}
-                          style={{
-                            ...inp,
-                            width: 180,
-                            textAlign: "left",
-                            paddingLeft: 30,
-                            borderRadius: 10,
-                            padding: "7px 12px 7px 30px",
-                            fontSize: 12,
-                          }}
+                          onChange={setSearch}
+                          placeholder="搜尋單號／商品／規格..."
+                          label="搜尋訂單"
                         />
                       </div>
                       <label
@@ -14136,7 +16915,7 @@ function ProfitCenter() {
                         <input
                           type="checkbox"
                           checked={lossOnly}
-                          onChange={(e) => setLossOnly(e.target.checked)}
+                          onChange={(e) => setLoss(e.target.checked)}
                           style={{ accentColor: "var(--dn)" }}
                         />{" "}
                         只看虧損（本期）
@@ -14144,6 +16923,7 @@ function ProfitCenter() {
                     </div>
                   </div>
                   <div
+                    ref={ordBox}
                     style={{
                       overflowX: "auto",
                       overflowY: "auto",
@@ -14152,7 +16932,7 @@ function ProfitCenter() {
                       borderRadius: 12,
                     }}
                   >
-                    {/* 手機隱藏通路費用／成本／毛利三欄（官網 6 欄、蝦皮 7 欄，欄序不同用兩支 class） */}
+                    {/* 官網、蝦皮同樣 7 欄。手機只留日期／營收／淨利，其餘點開看 */}
                     <table
                       className={isSL ? "tb-ord-sl" : "tb-ord-sp"}
                       style={{
@@ -14178,16 +16958,12 @@ function ProfitCenter() {
                               }))
                             }
                           >
-                            單號
+                            {/* 按這裡是照日期排，欄名兩個都寫 */}
+                            日期／單號
                           </SortTh>
-                          {!isSL && (
-                            <th
-                              scope="col"
-                              style={{ ...th, textAlign: "left" }}
-                            >
-                              商品
-                            </th>
-                          )}
+                          <th scope="col" style={{ ...th, textAlign: "left" }}>
+                            商品
+                          </th>
                           <SortTh
                             sortKey="revenue"
                             currentSort={orderSort}
@@ -14284,9 +17060,9 @@ function ProfitCenter() {
                       <tbody>
                         {pagedOrders.length > 0 ? (
                           pagedOrders.map((o) => {
-                            const isLoss = isSL
-                              ? o.net < 0
-                              : o.finalNetProfit < 0;
+                            const isLoss =
+                              !o.missCost &&
+                              (isSL ? o.net < 0 : o.finalNetProfit < 0);
                             const rev = isSL ? o.revenue : o.localGross;
                             const fee = o.channelFee;
                             const cost = isSL ? o.oCost : o.orderCost;
@@ -14294,6 +17070,18 @@ function ProfitCenter() {
                               ? o.currentOrderContribution
                               : o.grossProfit;
                             const net = isSL ? o.net : o.finalNetProfit;
+                            /* 只看虧損時，淨利下面多一行小字寫虧在哪 */
+                            const facts =
+                              lossOnly && isLoss
+                                ? lossFacts({
+                                    rev,
+                                    cost,
+                                    fee: isSL ? o.pFee : fee,
+                                    opx: isSL ? o.opx : o.orderOpExpense,
+                                    tax: isSL ? o.taxAmt : o.orderTax,
+                                    ...orderExtras(platform, o, costsEff),
+                                  })
+                                : null;
                             const isOpen = expandedId === o.orderId;
                             return (
                               <React.Fragment key={o.orderId}>
@@ -14348,30 +17136,9 @@ function ProfitCenter() {
                                     {o.orderId}
                                   </div>
                                 </td>
-                                {!isSL && (
-                                  <td style={{ ...td2, maxWidth: 180 }}>
-                                    <div
-                                      style={{
-                                        fontSize: 11,
-                                        fontWeight: 600,
-                                        color: "var(--t2)",
-                                        whiteSpace: "nowrap",
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        maxWidth: 170,
-                                      }}
-                                      title={(o.items || [])
-                                        .map((i) => i.name)
-                                        .join("、")}
-                                    >
-                                      {(o.items || []).length === 1
-                                        ? o.items[0].name
-                                        : `${o.items?.[0]?.name || "—"} 等 ${
-                                            o.items?.length || 0
-                                          } 件`}
-                                    </div>
-                                  </td>
-                                )}
+                                <td style={{ ...td2 }} title={orderItemsText(o.items)}>
+                                  <OrderItemsCell items={o.items} />
+                                </td>
                                 <td
                                   style={{
                                     ...td2,
@@ -14400,7 +17167,16 @@ function ProfitCenter() {
                                     color: "var(--dn)",
                                   }}
                                 >
-                                  -{fmt$(cost)}
+                                  {/* 有品項沒填成本：寫「未填」，毛利、淨利寫「—」，不要印出偏高的綠字 */}
+                                  {o.missCost ? (
+                                    <span
+                                      style={{ color: "var(--wn)", fontSize: 10, fontWeight: 700 }}
+                                    >
+                                      未填
+                                    </span>
+                                  ) : (
+                                    `-${fmt$(cost)}`
+                                  )}
                                 </td>
                                 <td
                                   style={{
@@ -14410,7 +17186,26 @@ function ProfitCenter() {
                                     fontWeight: 600,
                                   }}
                                 >
-                                  {fmt$(gross)}
+                                  {o.missCost ? (
+                                    <span style={{ color: "var(--t4)" }}>—</span>
+                                  ) : (
+                                    <>
+                                      {fmt$(gross)}
+                                      {rev > 0 && (
+                                        <span
+                                          style={{
+                                            display: "block",
+                                            fontSize: 10,
+                                            fontWeight: 500,
+                                            color: "var(--t3)",
+                                            marginTop: 2,
+                                          }}
+                                        >
+                                          {fmtP(gross / rev)}
+                                        </span>
+                                      )}
+                                    </>
+                                  )}
                                 </td>
                                 <td
                                   style={{
@@ -14418,18 +17213,21 @@ function ProfitCenter() {
                                     textAlign: "right",
                                     fontFamily: mono,
                                     fontWeight: 800,
-                                    color: isLoss
+                                    color: o.missCost
+                                      ? "var(--t4)"
+                                      : isLoss
                                       ? "var(--dn)"
                                       : "var(--accent)",
                                   }}
                                 >
-                                  {fmt$(net)}
+                                  {o.missCost ? "—" : fmt$(net)}
+                                  {facts && <LossFacts facts={facts} />}
                                 </td>
                               </tr>
                               {isOpen && (
                                 <tr>
                                   <td
-                                    colSpan={isSL ? 6 : 7}
+                                    colSpan={7}
                                     style={{
                                       ...td2,
                                       background: "var(--s2)",
@@ -14442,6 +17240,8 @@ function ProfitCenter() {
                                       slFp={slFp}
                                       slCosts={slEffCosts}
                                       spCosts={spEffCosts}
+                                      recipes={recipes}
+                                      components={components}
                                     />
                                   </td>
                                 </tr>
@@ -14452,7 +17252,7 @@ function ProfitCenter() {
                         ) : (
                           <tr>
                             <td
-                              colSpan={isSL ? 6 : 7}
+                              colSpan={7}
                               style={{
                                 ...td2,
                                 textAlign: "center",
@@ -14460,7 +17260,16 @@ function ProfitCenter() {
                                 padding: 40,
                               }}
                             >
-                              找不到符合條件的訂單
+                              <NoOrders
+                                hasOrders={currentData?.orderList?.length > 0}
+                                single={sY !== "All" && sY !== "Custom" && effM !== "All"}
+                                query={dSearch}
+                                lossOnly={lossOnly}
+                                onClear={() => {
+                                  setSearch("");
+                                  if (lossOnly) setLoss(false);
+                                }}
+                              />
                             </td>
                           </tr>
                         )}
@@ -14662,14 +17471,14 @@ function ProfitCenter() {
             >
               {/* 破壞性操作預設焦點給「取消」，避免殘留 Enter 誤觸清資料 */}
               <Btn
-                autoFocus={!!confirmBox.danger}
+                autoFocus={!!(confirmBox.danger || confirmBox.safe)}
                 onClick={() => setConfirmBox(null)}
               >
                 取消
               </Btn>
               <Btn
                 v={confirmBox.danger ? "danger" : "primary"}
-                autoFocus={!confirmBox.danger}
+                autoFocus={!(confirmBox.danger || confirmBox.safe)}
                 onClick={() => {
                   const fn = confirmBox.onOk;
                   setConfirmBox(null);
