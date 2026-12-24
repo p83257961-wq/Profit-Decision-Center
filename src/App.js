@@ -729,7 +729,6 @@ const CSS = `
   --dn:#C0392B;--dn-dim:rgba(192,57,43,0.05);--dn-bdr:rgba(192,57,43,0.18);
   --wn:#AD5A09;--wn-dim:rgba(173,90,9,0.05);--wn-bdr:rgba(173,90,9,0.18);
   --blue:#2E6DA4;--purple:#7B5EA7;--orange:#D4820A;--gold:#8B6914;
-  --kpi-info:#2E6DA4;--kpi-info2:#7B5EA7;
   --header-bg:rgba(255,255,255,0.92);
   --bar-track:#EAEAE6;
   --row-loss:rgba(192,57,43,0.04);
@@ -755,7 +754,6 @@ const CSS = `
   /* KPI 卡上沒有好壞意義的數字（預估總入帳、通路總成本佔比、真實抽成率、加購滲透率、加購品營收）：
      淺色是藍／紫，深色改成跟一般數字一樣的米白——深色版有顏色的數字只剩「達標／注意／警戒」。
      想要藍紫回來：這兩個值改成 --blue、--purple 的值就好 */
-  --kpi-info:#F0EEE6;--kpi-info2:#F0EEE6;
   --header-bg:rgba(31,30,29,0.9);
   --bar-track:#3A3936;
   --row-loss:rgba(234,148,133,0.07);
@@ -984,6 +982,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
 /* 損益分解從營收開始寫、多了兩三格：格子內距收一點；原料庫分類一列三個，點開的那個佔滿一列 */
 @media(min-width:1001px){
   .wf7 .wf-cell{min-width:0!important;padding:0 4px!important;}
+  .imp-ov{display:inline-flex;align-items:center;gap:10px;color:var(--t3);font-weight:600;}
   .g5{grid-template-columns:repeat(5,minmax(0,1fr));}
   .g5>div{padding-left:18px!important;padding-right:12px!important;}
   .cp-cats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 8px;}
@@ -1295,7 +1294,7 @@ input::placeholder,textarea::placeholder{color:var(--t3);opacity:1;}
   .ov-six{order:1;}
   .ov-trend{order:2;}
   .ov-six~*:not(.ov-trend){order:3;}
-  .ov-jump{display:none!important;}
+  .ov-jump,.imp-ov{display:none!important;}
   .ov-al-m{order:8;margin-top:14px;}
   .ov-al-t{display:flex;align-items:center;gap:6px;font-size:18px;font-weight:700;margin-bottom:10px;}
   .ov-al-b{display:flex;align-items:center;justify-content:center;gap:4px;width:100%;margin-top:8px;border:1px solid var(--s3);border-radius:10px;background:var(--s1);color:var(--t2);font-size:16px;font-weight:700;}
@@ -1741,15 +1740,15 @@ const Tag = ({ children, v = "default", style: st = {}, onClick, className }) =>
 
 /* 跟目標差多少：兩個百分比相減寫「百分點」，不寫 %，免得看成比例 */
 const PtGap = ({ d }) => (
-  <span style={{ marginLeft: "1em", color: d >= 0 ? "var(--up)" : "var(--dn)" }}>
+  <span style={{ marginLeft: "1em", color: d >= 0 ? "var(--up)" : "var(--wn)" }}>
     {d >= 0 ? "高" : "差"} {Math.abs(d).toFixed(2)} 百分點
   </span>
 );
 /* 各平台頁首的狀態：跟總覽同一句話。手機放不下，前面四個字收起來 */
-const StTag = ({ m, target, none, v }) => {
+const StTag = ({ m, target, none }) => {
   const r = roundRate(m);
   return (
-    <Tag v={none ? "default" : r >= target ? "ok" : v || (r > 0 ? "warn" : "bad")}>
+    <Tag v={none ? "default" : r >= target ? "ok" : r > 0 ? "warn" : "bad"}>
       {none ? (
         "無資料"
       ) : r >= target ? (
@@ -2168,6 +2167,8 @@ const CostRow = React.memo(function CostRow({
   const profitVal = p.profitContribution ?? p.estProfit ?? 0;
   /* 還沒填成本：毛利寫「—」，不印整筆營收和 100%（跟訂單表同一套） */
   const noCost = miss && p.soldQty > 0;
+  /* 整期都是送出去的（沒有收到錢）：毛利是負的只是贈品成本，不是賠錢，不用紅字 */
+  const giftOnly = !(p.totalRevenue > 0);
   const gmVal =
     !noCost && p.totalRevenue > 0
       ? (p.totalRevenue - p.totalCost) / p.totalRevenue
@@ -2252,7 +2253,13 @@ const CostRow = React.memo(function CostRow({
           textAlign: "right",
           fontWeight: 700,
           fontFamily: mono,
-          color: noCost ? "var(--t4)" : profitVal >= 0 ? "var(--up)" : "var(--dn)",
+          color: noCost
+            ? "var(--t4)"
+            : giftOnly
+            ? "var(--t2)"
+            : profitVal >= 0
+            ? "var(--up)"
+            : "var(--dn)",
         }}
       >
         {noCost ? "—" : fmt$(profitVal)}
@@ -2318,7 +2325,7 @@ const CostRow = React.memo(function CostRow({
                 fontFamily: mono,
                 fontWeight: 700,
                 fontSize: 13,
-                color: "var(--accent-text)",
+                color: "var(--t1)",
                 cursor: "pointer",
                 whiteSpace: "nowrap",
                 display: "inline-flex",
@@ -2812,18 +2819,57 @@ const posTargetOf = (fp) => pctOr(fp?.posTargetNet, 12) / 100;
 /* 比率先四捨五入到畫面精度（百分比兩位小數）再跟目標比：畫面寫 12.00% 就該算達標，
    不要因為 11.996% 亮黃燈（2026-09-23 複審 B3，全站同一個判準） */
 const roundRate = (x) => Math.round((Number(x) || 0) * 10000) / 10000;
+/* 全站數字的顏色（老闆 2026-12-24）：賺、達標＝綠，沒達標或變差＝橘，賠錢＝紅，其他一律黑灰。
+   例外：總覽的綜合淨利率跌破 10% 紅線仍是紅（老闆 08-25 定的） */
 const posNetColor = (nm, target = POS_TARGET_DEFAULT) => {
   const r = roundRate(nm);
-  return r >= target ? "var(--up)" : r >= 0.05 ? "var(--wn)" : "var(--dn)";
+  return r >= target ? "var(--up)" : r > 0 ? "var(--wn)" : "var(--dn)";
 };
 const posGmColor = (gm) => {
   const r = roundRate(gm);
-  return r >= 0.45 ? "var(--up)" : r >= 0.35 ? "var(--wn)" : "var(--dn)";
+  return r >= 0.45 ? "var(--up)" : r > 0 ? "var(--wn)" : "var(--dn)";
 };
 const posCovColor = (cov) => {
-  const r = roundRate(cov);
-  return r >= 0.9 ? "var(--up)" : r >= 0.6 ? "var(--wn)" : "var(--dn)";
+  return roundRate(cov) >= 0.9 ? "var(--up)" : "var(--wn)";
 };
+/* 官網真正沒成交的取消。刷卡沒過的單會自動取消、客人馬上再下一次，同一筆就算好幾次
+   （2026-11-18 有一位刷 14 次沒過、第 15 次成立，整個月的取消率被灌成 35.70%，實際 2.84%）。
+   同一天同金額只算一筆；當天或隔天有同金額的單成立＝重下成功，不算。again＝重下的筆數 */
+const slRealCancel = (orders, inP) => {
+  const cx = {};
+  const ok = new Set();
+  let all = 0;
+  (orders || []).forEach((o) => {
+    const rev = Number(o.revenue) || 0;
+    const back = Number(o.refunded) || 0;
+    const st = String(o.status || "");
+    const k = `${String(o.date || "").slice(0, 10)}|${rev}`;
+    const off = st.includes("取消") || st.includes("刪除") || (back > 0 && rev - back <= 0);
+    if (!off) ok.add(k);
+    if (!inP(o.date)) return;
+    all += rev;
+    if (off) cx[k] = (cx[k] || 0) + 1;
+  });
+  let n = 0;
+  let amt = 0;
+  let again = 0;
+  let dup = 0;
+  Object.keys(cx).forEach((k) => {
+    const [d, v] = k.split("|");
+    const t = Date.parse(`${d}T00:00:00Z`);
+    const next = t ? new Date(t + 864e5).toISOString().slice(0, 10) : "";
+    const one = ok.has(k) || ok.has(`${next}|${v}`) ? 0 : 1;
+    n += one;
+    amt += one * Number(v);
+    again += cx[k] - one;
+    dup += (cx[k] - one) * Number(v);
+  });
+  return { n, amt, again, all, r: all - dup > 0 ? amt / (all - dup) : 0 };
+};
+/* 扣掉重下的之後，比上月多 5 個百分點、而且至少 5 筆才提醒
+   （2026 年 1–11 月整月回測 0 次；單月最多升 4.68） */
+const slCancelUp = (now, prev) =>
+  !!now && !!prev && now.n >= 5 && roundRate(now.r) - roundRate(prev.r) >= 0.05;
 /* 營業費率分級（總覽大磚與三平台卡共用）：0 在目標內／1 FY2026 可接受帶／
    2 活動月加碼帶／3 需檢討。先四捨五入到顯示精度（百分比兩位）再比，
    否則 35.00% 會因浮點誤差 0.35000000000000003 被判成超標 */
@@ -3349,12 +3395,10 @@ function POSDashboard({
             marginBottom: 16,
           }}
         >
-          {/* 顏色跟淨利率數字同一套（posNetColor）：低於 5% 就是紅的 */}
           <StTag
             m={s.netMargin}
             target={posTarget}
             none={!(s.coveredRev > 0)}
-            v={roundRate(s.netMargin) >= 0.05 ? "warn" : "bad"}
           />
           {/* 不 disable：三平台一致由 toggleSnap 用 toast 說明為什麼不能鎖，
               disabled 按鈕無法聚焦，鍵盤／手機使用者會看不到任何原因 */}
@@ -3503,20 +3547,20 @@ function POSDashboard({
           >
             {[
               { l: "營收", v: s.coveredRev, c: "var(--t1)" },
-              { l: "商品成本", v: s.coveredGp - s.coveredRev, c: "var(--dn)" },
+              { l: "商品成本", v: s.coveredGp - s.coveredRev, c: "var(--t2)" },
               { l: "毛利", v: s.coveredGp, c: "var(--t1)" },
               s.coveredPayFee > 0 && {
                 l: "刷卡手續費",
                 v: -s.coveredPayFee,
-                c: "var(--dn)",
+                c: "var(--t2)",
               },
-              { l: "營業費", v: -s.coveredOp, c: "var(--dn)" },
-              { l: "稅賦（開票單）", v: -s.coveredTax, c: "var(--dn)" },
-              /* 虧損時用紅字（以前固定門市紫，負數也是紫色）（2026-11-12 掃描） */
+              { l: "營業費", v: -s.coveredOp, c: "var(--t2)" },
+              { l: "稅賦（開票單）", v: -s.coveredTax, c: "var(--t2)" },
+              /* 虧損時用紅字 */
               {
                 l: "淨利",
                 v: s.coveredNet,
-                c: s.coveredNet >= 0 ? accentColor : "var(--dn)",
+                c: s.coveredNet >= 0 ? "var(--up)" : "var(--dn)",
                 bold: true,
               },
             ]
@@ -4166,7 +4210,7 @@ function POSDashboard({
                         >
                           {fmt$(o.revenue)}
                         </td>
-                        <td style={{ ...td2, textAlign: "right", fontFamily: mono, color: "var(--dn)" }}>
+                        <td style={{ ...td2, textAlign: "right", fontFamily: mono, color: "var(--t2)" }}>
                           {o.missCost ? (
                             <span style={{ color: "var(--wn)", fontSize: 10, fontWeight: 700 }}>
                               {items.length ? "未填" : "無明細"}
@@ -4455,6 +4499,8 @@ function OverviewDashboard({
   spData,
   posData,
   posTarget,
+  slCancel,
+  imp,
   slOrders,
   spOrders,
   posOrders,
@@ -4620,6 +4666,10 @@ function OverviewDashboard({
     return l?.length && ordersLocked(l, p.k === "pos");
   }).length;
 
+  /* 最後一張單的日期；去年的才帶年份 */
+  const impDay = (d) =>
+    d.slice(0, 4) === thisYm.slice(0, 4) ? md(d) : `${d.slice(0, 4)}/${md(d)}`;
+  const impSame = !!imp.last.sl && OV_PLATS.every(({ k }) => imp.last[k] === imp.last.sl);
   const alerts = useMemo(() => {
     const list = [];
     /* amt＝金額，同一個顏色裡大的排前面；go＝點下去到哪裡，沒有對應清單的不給 go、也就不能點 */
@@ -4655,6 +4705,19 @@ function OverviewDashboard({
     );
     if (spLoss.n > 0)
       add("error", "蝦皮", lossText(spLoss), spLoss.sum, { id: "shopee", to: "loss" }, spLoss.n);
+    if (slCancelUp(slCancel?.now, slCancel?.prev))
+      add(
+        "warn",
+        "官網",
+        [
+          `取消變多：${slCancel.now.n} 筆佔 ${fmtP(slCancel.now.r)}，${
+            slCancel.prev.m
+          } 月 ${fmtP(slCancel.prev.r)}`,
+          `沒成交 ${fmt$(slCancel.now.amt)}`,
+        ],
+        slCancel.now.amt,
+        { id: "shopline" }
+      );
     if (slD && slD.returnRate > 0.05)
       add(
         "warn",
@@ -4875,6 +4938,7 @@ function OverviewDashboard({
     const rank = { error: 0, warn: 0, info: 1 };
     return list.sort((a, b) => rank[a.level] - rank[b.level] || b.amt - a.amt);
   }, [
+    slCancel,
     posTarget,
     slD,
     spS,
@@ -5154,7 +5218,7 @@ function OverviewDashboard({
                   ? "var(--dn)"
                   : a.level === "warn"
                   ? "var(--wn)"
-                  : "var(--blue)";
+                  : "var(--t3)";
               /* 有對應清單的整條可以點（以前看到「有虧損單」還要自己翻頁去找） */
               const Row = a.go ? "button" : "div";
               return (
@@ -5252,6 +5316,36 @@ function OverviewDashboard({
           </div>
   );
 
+  /* 三平台報表各匯到哪一天，也能在這裡匯入；手機沒有報表檔，不顯示 */
+  const impRow = (
+    <div
+      className="imp-ov"
+      style={{ fontSize: 12 }}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        imp.drop(e.dataTransfer.files);
+      }}
+    >
+      <span>
+        {impSame
+          ? `三平台報表都匯到 ${impDay(imp.last.sl)}`
+          : `報表匯到 ${OV_PLATS.map(
+              ({ k, name }) =>
+                `${name} ${imp.last[k] ? impDay(imp.last[k]) : "還沒匯"}`
+            ).join("・")}`}
+      </span>
+      <Btn
+        onClick={imp.pick}
+        disabled={imp.busy}
+        title="三平台報表可以一起選，也可以拖到這裡"
+        style={{ fontSize: 11, padding: "5px 12px" }}
+      >
+        <FileSpreadsheet size={12} /> {imp.busy ? "讀取中…" : "匯入報表"}
+      </Btn>
+    </div>
+  );
+
   /* 這個期間沒有營收：說清楚是還沒匯、還是單子都取消了，並給按鈕去最近有資料的月份
      （只給按鈕、不自動跳月份，老闆 2026-09-03 裁示） */
   const lastYm = Object.keys(allMonthly || {})
@@ -5305,6 +5399,11 @@ function OverviewDashboard({
           </div>
           {!syncing && lastYm && lastYm !== ym && (
             <Btn onClick={() => onPickMonth(lastYm)}>看 {lastYm.replace("-", "/")} →</Btn>
+          )}
+          {!syncing && (
+            <div className="m-hide" style={{ marginLeft: "auto" }}>
+              {impRow}
+            </div>
           )}
         </div>
       )}
@@ -5365,6 +5464,7 @@ function OverviewDashboard({
               {missing.length > 0 && `（還沒匯：${missing.map((p) => p.name).join("、")}）`}
               {ym && lockedPlats === OV_PLATS.length ? "・已鎖定" : ""}
             </span>
+            {impRow}
             {alerts.length > 0 && (
               <Tag
                 v={lossAll.n > 0 ? "bad" : "warn"}
@@ -5582,9 +5682,7 @@ function OverviewDashboard({
                       ? "var(--t2)"
                       : opexBandOf(totalOpexRate) === 0
                       ? "var(--up)"
-                      : opexBandOf(totalOpexRate) <= 2
-                      ? "var(--wn)"
-                      : "var(--dn)",
+                      : "var(--wn)",
                 }}
               >
                 {fmtP(totalOpexRate)}
@@ -5598,9 +5696,7 @@ function OverviewDashboard({
                     color:
                       opexBandOf(totalOpexRate) === 0
                         ? "var(--up)"
-                        : opexBandOf(totalOpexRate) <= 2
-                        ? "var(--wn)"
-                        : "var(--dn)",
+                        : "var(--wn)",
                   }}
                 >
                   {
@@ -5955,7 +6051,7 @@ function OverviewDashboard({
                                 ? "var(--t2)"
                                 : diff > 0
                                 ? "var(--up)"
-                                : "var(--dn)",
+                                : "var(--wn)",
                             sub:
                               prev === null
                                 ? "上月沒有資料"
@@ -5973,9 +6069,7 @@ function OverviewDashboard({
                             ? "var(--t2)"
                             : opexBandOf(p.opexRate) === 0
                             ? "var(--up)"
-                            : opexBandOf(p.opexRate) <= 2
-                            ? "var(--wn)"
-                            : "var(--dn)",
+                            : "var(--wn)",
                       },
                       { l: "客單價", v: none ? "—" : fmt$(p.aov) },
                     ].map((k, j) => (
@@ -8170,11 +8264,11 @@ const CmpVal = ({ label, cur, prev }) => {
   if (prev > 0) {
     const d = (cur - prev) / prev;
     txt = `${d >= 0 ? "+" : ""}${(d * 100).toFixed(1)}%`;
-    c = d > 0 ? "var(--up)" : d < 0 ? "var(--dn)" : "var(--t3)";
+    c = d > 0 ? "var(--up)" : d < 0 ? "var(--wn)" : "var(--t3)";
   } else {
     const d = cur - prev;
     txt = `${d >= 0 ? "+" : "-"}${fmt$(Math.abs(d))}`;
-    c = d > 0 ? "var(--up)" : d < 0 ? "var(--dn)" : "var(--t3)";
+    c = d > 0 ? "var(--up)" : d < 0 ? "var(--wn)" : "var(--t3)";
   }
   return (
     /* nowrap：手機上「營收」「淨利」以前會被擠成一字一行，整組放不下就整組換到下一行 */
@@ -8390,7 +8484,7 @@ function PeriodCompare({ monthly, sY, sM, partialDay, noNote }) {
                   <span
                     style={{
                       color:
-                        mCur > mPrev ? "var(--up)" : mCur < mPrev ? "var(--dn)" : "var(--t2)",
+                        mCur > mPrev ? "var(--up)" : mCur < mPrev ? "var(--wn)" : "var(--t2)",
                     }}
                   >
                     {fmtP(mCur)}
@@ -8430,7 +8524,7 @@ function PeriodCompare({ monthly, sY, sM, partialDay, noNote }) {
                   {x.bad ? (
                     "先不比（有品項沒填成本）"
                   ) : (
-                    <b style={{ color: x.d > 0 ? "var(--dn)" : "var(--up)" }}>
+                    <b style={{ color: x.d > 0 ? "var(--wn)" : "var(--up)" }}>
                       {x.d > 0 ? "多" : "少"} {Math.abs(x.d).toFixed(1)} 元
                     </b>
                   )}
@@ -8445,7 +8539,7 @@ function PeriodCompare({ monthly, sY, sM, partialDay, noNote }) {
             ) : (
               <span>
                 、營業費
-                <b style={{ color: b > a ? "var(--dn)" : "var(--up)" }}>
+                <b style={{ color: b > a ? "var(--wn)" : "var(--up)" }}>
                   {b > a ? "多" : "少"} {d} 元
                 </b>
                 （費率 {a.toFixed(1)}% → {b.toFixed(1)}%）
@@ -8748,7 +8842,7 @@ function OrderDetail({ order, isSL, slFp, slCosts, spCosts, recipes, components 
                       ? "var(--up)"
                       : "var(--dn)"
                     : r.neg
-                    ? "var(--dn)"
+                    ? "var(--t2)"
                     : "var(--t1)",
               }}
             >
@@ -9022,7 +9116,7 @@ function POSOrderDetail({
                       ? "var(--up)"
                       : "var(--dn)"
                     : r.neg
-                    ? "var(--dn)"
+                    ? "var(--t2)"
                     : "var(--t1)",
               }}
             >
@@ -11499,7 +11593,9 @@ function ProfitCenter() {
       for (const f of files) {
         try {
           const rows = await readReport(f);
-          got.push({ f, rows, pf: detectReport(rows[0]) || platform });
+          const pf = detectReport(rows[0]) || (platform === "overview" ? "" : platform);
+          if (!pf) throw new Error("認不出是哪個平台的報表，請到那個平台的頁面再匯一次");
+          got.push({ f, rows, pf });
         } catch (err) {
           bad(f, err);
         }
@@ -11670,13 +11766,16 @@ function ProfitCenter() {
       ? impDone.half
         ? "pos"
         : platform
-      : done.includes(platform)
-      ? platform
+      : done.includes(platform) || (platform === "overview" && !impDone.half)
+      ? platform /* 在總覽匯入就留在總覽 */
       : done[0];
     /* 等下會換平台或換月份時，數字框裡正在打的先存到原本的地方；留在原頁就不打斷 */
-    const toYm = done.includes(stay)
-      ? impDone.recs[stay].dates.filter(Boolean).sort().pop()?.slice(0, 7)
-      : null;
+    const toYm = (stay === "overview" ? done : done.filter((pf) => pf === stay))
+      .flatMap((pf) => impDone.recs[pf].dates)
+      .filter(Boolean)
+      .sort()
+      .pop()
+      ?.slice(0, 7);
     if (stay !== platform || (toYm && toYm !== `${sY}-${sM}`)) {
       const el = document.activeElement;
       if (el && el.tagName === "INPUT" && el.type === "number") el.blur();
@@ -11733,11 +11832,11 @@ function ProfitCenter() {
             : {}),
         }
       );
-      if (pf === stay && dates.length) {
-        setSY(dates[dates.length - 1].slice(0, 4));
-        setSM(dates[dates.length - 1].slice(5, 7));
-      }
     });
+    if (toYm) {
+      setSY(toYm.slice(0, 4));
+      setSM(toYm.slice(5, 7));
+    }
     if (done.length) setImpLast((p) => ({ ...p, ...out }));
     if (impDone.half) toast(impDone.half, { duration: 6000 });
     if (stay !== platform) setPlatform(stay);
@@ -12469,24 +12568,18 @@ function ProfitCenter() {
     return map;
   }, [slOrders, slFp, slEffCosts]);
 
-  /* 官網每月取消（含刪除、全額退款）佔原始營收：跟 slData 的 cancelledTotal 同一個判斷 */
+  /* 官網這一期與上個月的取消（扣掉重下的）：官網頁那張卡、總覽的提醒共用 */
   const slCancel = useMemo(() => {
-    const m = {};
-    Object.values(slOrders).forEach((o) => {
-      const k = String(o.date || "").substring(0, 7);
-      const st = String(o.status || "");
-      const refunded = Number(o.refunded) || 0;
-      const t = m[k] || (m[k] = { all: 0, cx: 0 });
-      t.all += o.revenue;
-      if (
-        st.includes("取消") ||
-        st.includes("刪除") ||
-        (refunded > 0 && o.revenue - refunded <= 0)
-      )
-        t.cx += o.revenue;
-    });
-    return m;
-  }, [slOrders]);
+    const all = Object.values(slOrders);
+    const ym = `${sY}-${effM}`;
+    const one = /^\d{4}-\d{2}$/.test(ym);
+    const back = one ? ymBack(ym, 1) : "";
+    const prev = one ? slRealCancel(all, (d) => String(d).startsWith(back)) : null;
+    return {
+      now: slRealCancel(all, inPeriod),
+      prev: prev && prev.all > 0 ? { ...prev, m: Number(back.slice(5)) } : null,
+    };
+  }, [slOrders, inPeriod, sY, effM]);
 
   const spMonthly = useMemo(() => {
     const map = {};
@@ -12545,12 +12638,15 @@ function ProfitCenter() {
   );
 
   /* ─── Derived state ────────────────────────────────────────── */
-  const slCancelPrev = (() => {
-    const k = `${sY}-${effM}`;
-    if (!/^\d{4}-\d{2}$/.test(k) || k >= `${curYM.y}-${curYM.m}`) return null;
-    const p = slCancel[ymBack(k, 1)];
-    return p && p.all > 0 ? { m: Number(ymBack(k, 1).slice(5)), r: p.cx / p.all } : null;
-  })();
+  /* 三平台手上最後一張單的日期（不分期間），總覽用來看報表匯到哪一天 */
+  const impDays = useMemo(() => {
+    const last = (orders) =>
+      Object.values(orders).reduce((m, o) => {
+        const d = String(o.date || "").slice(0, 10);
+        return d > m && /^20\d{2}-\d{2}-\d{2}$/.test(d) ? d : m;
+      }, "");
+    return { sl: last(slOrders), sp: last(spOrders), pos: last(posOrders) };
+  }, [slOrders, spOrders, posOrders]);
   const isOverview = platform === "overview";
   const isSL = platform === "shopline";
   const isPOS = platform === "pos";
@@ -15766,6 +15862,13 @@ function ProfitCenter() {
                 spData={spData}
                 posData={posData}
                 posTarget={posTargetOf(slFp)}
+                slCancel={slCancel}
+                imp={{
+                  last: impDays,
+                  busy: impBusy,
+                  pick: () => fRef.current._fileInput?.click(),
+                  drop: processFiles,
+                }}
                 slOrders={slOrders}
                 spOrders={spOrders}
                 posOrders={posOrdersEff}
@@ -15910,16 +16013,10 @@ function ProfitCenter() {
                           marginBottom: 16,
                         }}
                       >
-                        {/* 顏色跟淨利率數字同一套三段色：目標 −3 個百分點以內是黃，再低是紅 */}
                         <StTag
                           m={slD.trueNetMargin}
                           target={slD.targetNetRate}
                           none={slD.valid === 0}
-                          v={
-                            roundRate(slD.trueNetMargin) >= slD.targetNetRate - 0.03
-                              ? "warn"
-                              : "bad"
-                          }
                         />
                         {slD.returnCount > 0 && (
                           <Tag v={slD.returnRate > 0.05 ? "warn" : "default"}>
@@ -16012,12 +16109,7 @@ function ProfitCenter() {
                               color:
                                 slD.valid === 0
                                   ? "var(--t4)"
-                                  : slD.gapVal >= 0
-                                  ? "var(--up)"
-                                  : roundRate(slD.trueNetMargin) >=
-                                    slD.targetNetRate - 0.03
-                                  ? "var(--wn)"
-                                  : "var(--dn)",
+                                  : posNetColor(slD.trueNetMargin, slD.targetNetRate),
                             }}
                           >
                             {/* 沒訂單顯示「—」，照門市的寫法（2026-11-04 複審） */}
@@ -16068,20 +16160,20 @@ function ProfitCenter() {
                         >
                           {[
                             { l: "營收", v: slD.rev, c: "var(--t1)" },
-                            { l: "成本（含贈品）", v: -slD.cost, c: "var(--dn)" },
-                            { l: "通路費", v: -(slD.pFee + slD.sCost), c: "var(--dn)" },
+                            { l: "成本（含贈品）", v: -slD.cost, c: "var(--t2)" },
+                            { l: "通路費", v: -(slD.pFee + slD.sCost), c: "var(--t2)" },
                             {
                               l: "通路後毛利",
                               v: slD.contributionMargin,
                               c: "var(--t1)",
                             },
-                            { l: "營業費", v: -slD.opExpTotal, c: "var(--dn)" },
-                            { l: "稅賦（開票單）", v: -slD.taxTotal, c: "var(--dn)" },
+                            { l: "營業費", v: -slD.opExpTotal, c: "var(--t2)" },
+                            { l: "稅賦（開票單）", v: -slD.taxTotal, c: "var(--t2)" },
                             {
                               l: "淨利",
                               v: slD.net,
                               /* 虧損時用紅字（以前固定綠色，負數也是綠的）（2026-11-12 掃描） */
-                              c: slD.net >= 0 ? "var(--accent)" : "var(--dn)",
+                              c: slD.net >= 0 ? "var(--up)" : "var(--dn)",
                               bold: true,
                             },
                           ].map((item, i, arr) => (
@@ -16146,8 +16238,8 @@ function ProfitCenter() {
                             roundRate(slD.grossMargin) >= 0.62
                               ? "var(--up)"
                               : roundRate(slD.grossMargin) >= 0.58
-                              ? "var(--accent)"
-                              : "var(--dn)",
+                              ? "var(--up)"
+                              : "var(--wn)",
                           h:
                             roundRate(slD.grossMargin) >= 0.62
                               ? "✓ 高於 62%，表現優異"
@@ -16168,9 +16260,7 @@ function ProfitCenter() {
                             );
                             return r >= 0.52
                               ? "var(--up)"
-                              : r >= 0.5
-                              ? "var(--wn)"
-                              : "var(--dn)";
+                              : "var(--wn)";
                           })(),
                           /* 「理論天花板 ≈54.5%」是含 1% 系統費的舊口徑，11-02 不逐單扣後 1／3／4 月都超過它，刪掉（2026-11-03 稽核） */
                           h: (() => {
@@ -16190,15 +16280,13 @@ function ProfitCenter() {
                           l: "營收折讓率",
                           v: fmtP(slD.voucherRate),
                           c:
-                            roundRate(slD.voucherRate) > 0.065
-                              ? "var(--dn)"
-                              : roundRate(slD.voucherRate) > 0.055
+                            roundRate(slD.voucherRate) > 0.055
                               ? "var(--wn)"
                               : roundRate(slD.voucherRate) < 0.04
                               ? "var(--t3)"
                               : roundRate(slD.voucherRate) <= 0.045
                               ? "var(--up)"
-                              : "var(--purple)",
+                              : "var(--t1)",
                           h:
                             roundRate(slD.voucherRate) > 0.065
                               ? "⚠ 超過單月上限 6.5%，折扣要減少"
@@ -16214,9 +16302,7 @@ function ProfitCenter() {
                           l: "贈品成本佔比",
                           v: fmtP(slD.giftCostRate || 0),
                           c:
-                            roundRate(slD.giftCostRate) > 0.045
-                              ? "var(--dn)"
-                              : roundRate(slD.giftCostRate) > 0.035
+                            roundRate(slD.giftCostRate) > 0.035
                               ? "var(--wn)"
                               : roundRate(slD.giftCostRate) >= 0.018
                               ? "var(--up)"
@@ -16298,12 +16384,33 @@ function ProfitCenter() {
                           l: "取消訂單",
                           v: fmt$(slD.cancelledTotal),
                           c: "var(--t1)",
-                          h: `${slD.cancelledN} 筆・佔原始營收 ${fmtP(
-                            slD.rawTotal > 0 ? slD.cancelledTotal / slD.rawTotal : 0
-                          )}${slCancelPrev ? `（${slCancelPrev.m} 月 ${fmtP(slCancelPrev.r)}）` : ""}${
-                            slD.returnRev > 0 ? `・部分退款 ${fmt$(slD.returnRev)}` : ""
-                          }`,
-                          tip: `原始營收 ${fmt$(slD.rawTotal)}，扣掉取消、刪除、全額退款與部分退款才是本期營收`,
+                          h: (
+                            <>
+                              <div className={slD.cancelledN > 0 ? "m-hide" : undefined}>
+                                {slD.cancelledN} 筆
+                                {slCancel.now.again > 0 && `，${slCancel.now.again} 筆是重下的`}
+                                {slD.returnRev > 0 && `・部分退款 ${fmt$(slD.returnRev)}`}
+                              </div>
+                              {slD.cancelledN > 0 && (
+                                <div
+                                  style={
+                                    slCancelUp(slCancel.now, slCancel.prev)
+                                      ? { color: "var(--wn)", fontWeight: 600 }
+                                      : undefined
+                                  }
+                                >
+                                  {slCancel.now.again > 0 ? "扣掉重下的剩" : "沒成交"}{" "}
+                                  {slCancel.now.n} 筆，佔 {fmtP(slCancel.now.r)}
+                                  {slCancel.prev && (
+                                    <span style={{ display: "inline-block" }}>
+                                      （{slCancel.prev.m} 月 {fmtP(slCancel.prev.r)}）
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          ),
+                          tip: `原始營收 ${fmt$(slD.rawTotal)}，扣掉取消、刪除、全額退款與部分退款才是本期營收。刷卡沒過又重下的單，同一天同金額只算一筆；當天或隔天有成立就不算沒成交。沒成交共 ${fmt$(slCancel.now.amt)}`,
                         },
                       ].map((k, i) => (
                         <div
@@ -16363,21 +16470,21 @@ function ProfitCenter() {
                         {
                           l: "預估總入帳",
                           v: fmt$(slD.inbound),
-                          c: "var(--kpi-info)",
+                          c: "var(--t1)",
                           h: "營收扣掉金流、物流費",
                           tip: "扣除金流、物流後的入帳金額（系統服務費另外月扣，含在營業費）",
                         },
                         {
                           l: "通路費佔比",
                           v: fmtP(slD.realCommissionRate),
-                          c: "var(--kpi-info)",
+                          c: "var(--t1)",
                           h: "金流＋物流 ÷ 營收",
                           tip: "金流＋物流 ÷ 營收（系統服務費含在營業費）",
                         },
                         {
                           l: "加購品營收",
                           v: fmt$(slD.addOnRev),
-                          c: slD.addOnRev > 0 ? "var(--kpi-info2)" : "var(--t3)",
+                          c: slD.addOnRev > 0 ? "var(--t1)" : "var(--t3)",
                           h: `${slD.addOnQty} 件・佔營收 ${fmtP(
                             slD.rev > 0 ? slD.addOnRev / slD.rev : 0
                           )}`,
@@ -16387,7 +16494,7 @@ function ProfitCenter() {
                           v: fmtP(
                             slD.valid > 0 ? slD.addOnOrders / slD.valid : 0
                           ),
-                          c: "var(--kpi-info)",
+                          c: "var(--t1)",
                           h: `${slD.valid} 筆裡有 ${slD.addOnOrders} 筆加購`,
                           tip: "每月加價購檔期成效：有加購的訂單 ÷ 訂單數",
                         },
@@ -16569,13 +16676,7 @@ function ProfitCenter() {
                               color:
                                 spS.validN === 0
                                   ? "var(--t4)"
-                                  : roundRate(spS.netMargin) >= spS.targetNet
-                                  ? "var(--up)"
-                                  : roundRate(spS.netMargin) >= spS.targetNet * 0.6
-                                  ? "var(--orange)"
-                                  : spS.netMargin > 0
-                                  ? "var(--wn)"
-                                  : "var(--dn)",
+                                  : posNetColor(spS.netMargin, spS.targetNet),
                             }}
                           >
                             {spS.validN === 0 ? "—" : fmtP(spS.netMargin)}
@@ -16675,7 +16776,7 @@ function ProfitCenter() {
                                         ? "var(--up)"
                                         : "var(--dn)"
                                       : item.neg
-                                      ? "var(--dn)"
+                                      ? "var(--t2)"
                                       : "var(--t1)",
                                   }}
                                 >
@@ -16711,13 +16812,9 @@ function ProfitCenter() {
                               spS.tG > 0 ? (spS.tG - spS.tC) / spS.tG : 0
                             );
                             /* 63–65% 是 ⚠ 正常帶下緣：顏色跟判定句一致用警示色，不是綠（F45） */
-                            return r >= 0.68
+                            return r >= 0.65
                               ? "var(--up)"
-                              : r >= 0.65
-                              ? "var(--accent)"
-                              : r >= 0.63
-                              ? "var(--wn)"
-                              : "var(--dn)";
+                              : "var(--wn)";
                           })(),
                           note: (() => {
                             const r = roundRate(
@@ -16743,9 +16840,7 @@ function ProfitCenter() {
                           c:
                             roundRate(spS.grossMargin) >= 0.475
                               ? "var(--up)"
-                              : roundRate(spS.grossMargin) >= 0.455
-                              ? "var(--wn)"
-                              : "var(--dn)",
+                              : "var(--wn)",
                           note:
                             roundRate(spS.grossMargin) >= 0.505
                               ? "✓ 超越 50.5%，表現優異"
@@ -16760,15 +16855,13 @@ function ProfitCenter() {
                           more: `（共 ${fmt$(spS.tV)}）`,
                           v: fmtP(spS.voucherRate),
                           c:
-                            roundRate(spS.voucherRate) > 0.03
-                              ? "var(--dn)"
-                              : roundRate(spS.voucherRate) > 0.025
+                            roundRate(spS.voucherRate) > 0.025
                               ? "var(--wn)"
                               : roundRate(spS.voucherRate) < 0.008
                               ? "var(--t3)"
                               : roundRate(spS.voucherRate) <= 0.015
                               ? "var(--up)"
-                              : "var(--purple)",
+                              : "var(--t1)",
                           note:
                             roundRate(spS.voucherRate) > 0.03
                               ? "⚠ 超過單月上限 3%，折扣要減少"
@@ -16786,7 +16879,7 @@ function ProfitCenter() {
                         {
                           l: "手續費佔比",
                           v: fmtP(spS.feeRate),
-                          c: "var(--kpi-info)",
+                          c: "var(--t1)",
                           note: "實際手續費＋蝦幣回饋 ÷ 營收",
                           hm: "m-hide",
                           tip: "結算檔實際手續費＋蝦幣回饋 ÷ 營收（實測值，非固定費率）",
@@ -16794,7 +16887,7 @@ function ProfitCenter() {
                         {
                           l: "退貨／退款排除",
                           v: `${spS.refundN} 筆`,
-                          c: spS.refundN > 0 ? "var(--wn)" : "var(--t3)",
+                          c: spS.refundN > 0 ? "var(--t1)" : "var(--t3)",
                           note: `${fmt$(spS.refundG)} 未計入營收`,
                           /* 退款排除是事實不是門檻判定：期間只有退款單時也要顯示（2026-11-04 複審） */
                           fact: true,
@@ -16878,14 +16971,14 @@ function ProfitCenter() {
                         {
                           l: "預估總入帳",
                           v: fmt$(spS.tG - spS.tF),
-                          c: "var(--kpi-info)",
+                          c: "var(--t1)",
                           h: `營收扣掉手續費 ${fmt$(spS.tF)}`,
                           tip: "營收扣除手續費（賣場券已在營收扣過，不重複扣）",
                         },
                         {
                           l: "商品毛利",
                           v: fmt$(spS.tG - spS.tC),
-                          c: "var(--up)",
+                          c: "var(--t1)",
                           h: `營收扣掉商品成本 ${fmt$(spS.tC)}`,
                           hm: "m-hide",
                           /* 毛利率只留下排「商品毛利率」那張卡（2026-11-03 稽核） */
@@ -17281,7 +17374,7 @@ function ProfitCenter() {
                                     ...td2,
                                     textAlign: "right",
                                     fontFamily: mono,
-                                    color: "var(--dn)",
+                                    color: "var(--t2)",
                                   }}
                                 >
                                   -{fmt$(fee)}
@@ -17291,7 +17384,7 @@ function ProfitCenter() {
                                     ...td2,
                                     textAlign: "right",
                                     fontFamily: mono,
-                                    color: "var(--dn)",
+                                    color: "var(--t2)",
                                   }}
                                 >
                                   {/* 有品項沒填成本：寫「未填」，毛利、淨利寫「—」，不要印出偏高的綠字 */}
